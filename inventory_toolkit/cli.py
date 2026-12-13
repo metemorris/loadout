@@ -394,6 +394,7 @@ def _packing_plan_dict(plan: PackingPlan) -> Dict[str, Any]:
         "id": plan.id,
         "trip": plan.trip,
         "status": plan.status,
+        "mode": plan.mode,
         "created_at": plan.created_at,
         "sections": {
             section: [
@@ -434,6 +435,8 @@ def _execution_dict(execution: TripExecution) -> Dict[str, Any]:
                 "source": action.source,
                 "destination": action.destination,
                 "reason": action.reason,
+                **({"packing_plan": action.packing_plan, "packed_quantity": action.packed_quantity}
+                   if action.packed_quantity is not None else {}),
                 "state": action.state,
                 "states": [
                     {"timestamp": state.timestamp, "status": state.status, "notes": state.notes}

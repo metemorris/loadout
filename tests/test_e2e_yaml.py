@@ -1,5 +1,6 @@
 import pytest
 import yaml
+from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from api.app import create_app
@@ -7,14 +8,141 @@ from inventory_toolkit import (
     confirm_packing_decisions,
     compile_packing_context,
     load_inventory,
+    load_trips,
     load_trip_executions,
     move_items,
     record_execution_action,
 )
 from inventory_toolkit.repository import YamlCatalogRepository
+from inventory_toolkit.trips import create_trip
 
 
 pytestmark = pytest.mark.e2e
+
+
+def test_yaml_quantity_mode_can_edit_counts_and_restore_precise_plan(example_data):
+    client = TestClient(create_app(repository=YamlCatalogRepository(example_data)))
+    trip_url = "/api/trips/sample-trip"
+    inventory_before = (example_data / "clothes.yaml").read_bytes()
+    ledger_before = (example_data / "trip_executions.yaml").read_bytes()
+
+    response = client.put(f"{trip_url}/packing-mode", json={"mode": "quantity"})
+    assert response.status_code == 200, response.text
+    quantity_plan = response.json()["plans"][-1]
+    assert quantity_plan["mode"] == "quantity"
+    assert len(quantity_plan["sections"]) == 9
+    row = {"item": None, "requirement": "sock_pairs", "quantity": 5, "reason": "One midpoint wash"}
+    section_url = f"{trip_url}/quantity-plans/{quantity_plan['id']}/pack"
+    response = client.put(section_url, json={"entries": [row], "expected_entries": []})
+    assert response.status_code == 200, response.text
+    saved_rows = response.json()["plans"][-1]["sections"]["pack"]
+    assert saved_rows[0]["quantity"] == 5
+    assert saved_rows[0]["item"] is None
+    assert client.put(section_url, json={"entries": [], "expected_entries": []}).status_code == 409
+    assert client.put(section_url, json={
+        "entries": [dict(row, item="home-socks")], "expected_entries": saved_rows,
+    }).status_code == 422
+    assert client.post(f"{trip_url}/packing-batch", json={
+        "plan_id": quantity_plan["id"], "decisions": [{"section": "pack", "entry_index": 1}],
+        "confirmed": True,
+    }).status_code == 409
+
+    exact = client.put(f"{trip_url}/packing-mode", json={"mode": "precise"})
+    assert exact.status_code == 200, exact.text
+    assert exact.json()["plans"][-1]["sections"]["pack"][0]["item"] == "home-white-t-shirt"
+    quantity = client.put(f"{trip_url}/packing-mode", json={"mode": "quantity"})
+    assert quantity.status_code == 200, quantity.text
+    assert quantity.json()["plans"][-1]["sections"]["pack"] == saved_rows
+    assert (example_data / "clothes.yaml").read_bytes() == inventory_before
+    assert (example_data / "trip_executions.yaml").read_bytes() == ledger_before
+
+
+def test_yaml_quantity_packing_logs_actual_counts_without_inventory_moves(example_data):
+    sample = load_trips(example_data).get("sample-trip")
+    trip = create_trip(
+        "quantity-checklist", "Quantity Checklist", "planned", sample.start_date, sample.end_date,
+        sample.legs, places=sample.places, luggage=sample.luggage, data_dir=example_data,
+    )
+    client = TestClient(create_app(repository=YamlCatalogRepository(example_data)))
+    trip_url = f"/api/trips/{trip.id}"
+    plan = client.put(f"{trip_url}/packing-mode", json={"mode": "quantity"}).json()["plans"][-1]
+    row = {"requirement": "tank_tops", "quantity": 2, "container": "carry-on", "reason": "For warm days"}
+    section_url = f"{trip_url}/quantity-plans/{plan['id']}/pack"
+    assert client.put(section_url, json={"entries": [row], "expected_entries": []}).status_code == 200
+    inventory_before = (example_data / "clothes.yaml").read_bytes()
+    count_url = f"{trip_url}/quantity-packing"
+    payload = {
+        "plan_id": plan["id"], "section": "pack", "entry_index": 1, "expected_entry": row,
+        "quantity": 1, "expected_quantity": 0,
+    }
+
+    assert client.put(count_url, json=payload).status_code == 428
+    assert client.put(count_url, json={**payload, "confirmed": True}).status_code == 428
+    assert client.get(trip_url).json()["executions"] == []
+    payload.update(confirmed=True, confirm_plan=True)
+    partial = client.put(count_url, json=payload)
+    assert partial.status_code == 200, partial.text
+    detail = partial.json()
+    assert detail["plans"][-1]["status"] == "confirmed"
+    assert detail["quantityPackedCounts"][plan["id"]] == {"pack:1": 1}
+    action, = detail["executions"][0]["actions"]
+    assert action["kind"] == "packed" and action["packed_quantity"] == 1
+    assert action["item"] is action["source"] is action["destination"] is None
+    assert action["states"][-1]["status"] == "applied"
+    assert len(client.put(count_url, json=payload).json()["executions"][0]["actions"]) == 1
+    assert client.put(count_url, json={**payload, "quantity": 2}).status_code == 409
+
+    complete = client.put(count_url, json={**payload, "quantity": 2, "expected_quantity": 1})
+    assert complete.status_code == 200, complete.text
+    assert client.get(trip_url).json()["quantityPackedCounts"][plan["id"]] == {"pack:1": 2}
+
+    revised = client.put(section_url, json={
+        "entries": [{"requirement": "socks", "quantity": 4, "reason": "For hiking"}, row],
+        "expected_entries": [row],
+    })
+    assert revised.status_code == 200, revised.text
+    revision = revised.json()["plans"][-1]
+    assert revised.json()["quantityPackedCounts"][revision["id"]] == {"pack:2": 2}
+    undo = client.put(count_url, json={
+        **payload, "plan_id": revision["id"], "entry_index": 2, "quantity": 0, "expected_quantity": 2,
+    })
+    assert undo.status_code == 200, undo.text
+    assert client.get(trip_url).json()["quantityPackedCounts"][revision["id"]] == {"pack:2": 0}
+    assert (example_data / "clothes.yaml").read_bytes() == inventory_before
+
+
+def test_yaml_trip_purchase_registers_multiple_copies_from_quantity_plan(example_data):
+    sample = load_trips(example_data).get("sample-trip")
+    trip = create_trip(
+        "quantity-trip", "Quantity Trip", "planned", sample.start_date, sample.end_date,
+        sample.legs, places=sample.places, luggage=sample.luggage, data_dir=example_data,
+    )
+    client = TestClient(create_app(repository=YamlCatalogRepository(example_data)))
+    trip_url = f"/api/trips/{trip.id}"
+    draft = client.put(f"{trip_url}/packing-mode", json={"mode": "quantity"}).json()["plans"][-1]
+    payload = {
+        "plan_id": draft["id"], "purchase_id": str(uuid4()), "name": "Underwear", "type": "underwear",
+        "quantity": 5, "current_location": "carry-on", "preferred_location": "home",
+    }
+    before = len(load_inventory(example_data).items)
+    purchase_url = f"{trip_url}/purchases"
+    assert client.post(purchase_url, json=payload).status_code == 428
+    response = client.post(purchase_url, json={**payload, "confirmed": True})
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail["plans"][-1]["status"] == "confirmed"
+    assert detail["plans"][-1]["mode"] == "quantity"
+    actions = detail["executions"][0]["actions"]
+    assert len(actions) == 5
+    assert all(action["kind"] == "purchased" and action["states"][-1]["status"] == "applied" for action in actions)
+    inventory = load_inventory(example_data)
+    copies = [inventory.resolve_item(action["item"]) for action in actions]
+    assert len({item.id for item in copies}) == len(copies)
+    assert len({item.definition_id for item in copies}) == 1
+    assert all(item.current_location == "carry-on" and item.preferred_location == "home" for item in copies)
+    assert all(not item.movements for item in copies)
+    assert client.post(purchase_url, json={**payload, "confirmed": True}).status_code == 200
+    assert len(load_inventory(example_data).items) == before + 5
 
 
 def test_yaml_catalog_loads_and_compiles_complete_context(example_data):

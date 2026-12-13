@@ -1,4 +1,4 @@
-import type { InventoryCreatePayload, InventoryItem, InventoryOptions, InventoryResponse, LocationDetail, MovementPlan, Overview, PackingBatchResponse, PackingSection, TripDetailResponse, TripListResponse } from './types'
+import type { InventoryCreatePayload, InventoryItem, InventoryOptions, InventoryResponse, LocationDetail, MovementPlan, Overview, PackingBatchResponse, PackingMode, PackingPlanEntry, PackingSection, QuantityPackingSection, TripDetailResponse, TripListResponse } from './types'
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -23,6 +23,30 @@ export const api = {
   }),
   trips: () => request<TripListResponse>('/api/trips'),
   trip: (id: string) => request<TripDetailResponse>(`/api/trips/${encodeURIComponent(id)}`),
+  changePackingMode: (tripId: string, mode: PackingMode) => request<TripDetailResponse>(`/api/trips/${encodeURIComponent(tripId)}/packing-mode`, {
+    method: 'PUT',
+    body: JSON.stringify({ mode }),
+  }),
+  saveQuantitySection: (tripId: string, planId: string, section: PackingSection, entries: PackingPlanEntry[], expectedEntries: PackingPlanEntry[]) => request<TripDetailResponse>(`/api/trips/${encodeURIComponent(tripId)}/quantity-plans/${encodeURIComponent(planId)}/${section}`, {
+    method: 'PUT',
+    body: JSON.stringify({ entries, expected_entries: expectedEntries }),
+  }),
+  recordPackedQuantity: (tripId: string, payload: {
+    plan_id: string
+    section: QuantityPackingSection
+    entry_index: number
+    expected_entry: PackingPlanEntry
+    quantity: number
+    expected_quantity: number
+    confirm_plan: boolean
+  }) => request<TripDetailResponse>(`/api/trips/${encodeURIComponent(tripId)}/quantity-packing`, {
+    method: 'PUT',
+    body: JSON.stringify({ ...payload, confirmed: true }),
+  }),
+  recordTripPurchase: (tripId: string, planId: string, purchaseId: string, payload: InventoryCreatePayload) => request<TripDetailResponse>(`/api/trips/${encodeURIComponent(tripId)}/purchases`, {
+    method: 'POST',
+    body: JSON.stringify({ ...payload, plan_id: planId, purchase_id: purchaseId, confirmed: true }),
+  }),
   swapCandidates: (tripId: string, planId: string, itemId: string) => request<InventoryResponse>(`/api/trips/${encodeURIComponent(tripId)}/packing-plans/${encodeURIComponent(planId)}/swap-candidates?item_id=${encodeURIComponent(itemId)}`),
   packBatch: (tripId: string, payload: {
     plan_id: string

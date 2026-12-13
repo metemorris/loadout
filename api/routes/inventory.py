@@ -12,7 +12,7 @@ from inventory_toolkit.movement import (
     MovementError,
     move_items,
     plan_movement,
-    register_inventory_item,
+    register_inventory_items,
 )
 from inventory_toolkit.paths import default_data_directory
 
@@ -152,7 +152,7 @@ def create_inventory_item(
     request: InventoryItemRequest,
     context: ApiContext = Depends(get_context),
 ) -> Dict[str, Any]:
-    """Register one confirmed physical possession in the durable inventory."""
+    """Register confirmed physical possessions in the durable inventory."""
 
     if not request.confirmed:
         raise HTTPException(status_code=428, detail="Explicit confirmation is required")
@@ -161,8 +161,11 @@ def create_inventory_item(
         current_location = inventory.resolve_location(request.current_location).id
         preferred_location = inventory.resolve_location(request.preferred_location).id
         item_id = _new_item_id(request.name, preferred_location, inventory)
-        result = register_inventory_item(
-            item_id,
+        item_ids = (item_id,) + tuple(
+            "{}-copy-{:02d}".format(item_id, index) for index in range(2, request.quantity + 1)
+        )
+        results = register_inventory_items(
+            item_ids,
             item_id,
             current_location,
             confirmed=True,
@@ -177,7 +180,8 @@ def create_inventory_item(
         )
     except (MovementError, LookupError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"item": item_payload(result.item), "applied": result.applied}
+    items = [item_payload(result.item) for result in results]
+    return {"item": items[0], "applied": True, **({"items": items} if len(items) > 1 else {})}
 
 
 @router.post("/movements/preview")

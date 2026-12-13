@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 import yaml
 
 from .loader import load_inventory
-from .movement import move_items, plan_movement, register_purchased_item, update_item_status
+from .movement import move_items, plan_movement, register_purchased_items, update_item_status
 from .paths import default_data_directory
 from .packing import PLAN_SECTIONS, PackingPlan, load_packing_plan, load_packing_plans
 from .trips import (
@@ -31,7 +31,7 @@ EXECUTION_FIELDS = {
 }
 ACTION_FIELDS = {
     "id", "timestamp", "kind", "item", "description", "decision", "leg", "source",
-    "destination", "reason", "states",
+    "destination", "reason", "states", "packing_plan", "packed_quantity",
 }
 STATE_FIELDS = {"timestamp", "status", "notes"}
 RECONCILIATION_FIELDS = {
@@ -47,6 +47,7 @@ RECONCILIATION_TOPICS = (
     "rejected_or_changed",
 )
 MOVEMENT_KINDS = frozenset({"packed", "transferred", "returned", "stayed"})
+QUANTITY_PACKING_SECTIONS = ("pack", "optional")
 STATUS_BY_KIND = {"damaged": "damaged", "discarded": "discarded", "lost": "lost"}
 
 
@@ -84,6 +85,8 @@ class ExecutionAction:
     destination: Optional[str]
     reason: str
     states: Tuple[ActionState, ...]
+    packing_plan: Optional[str] = None
+    packed_quantity: Optional[int] = None
 
     @property
     def state(self) -> str:
@@ -214,7 +217,7 @@ def _check_fields(
 
 
 def _decision_entry(plan: PackingPlan, reference: str) -> Any:
-    match = DECISION_PATTERN.fullmatch(reference or "")
+    match = DECISION_PATTERN.fullmatch(reference) if isinstance(reference, str) else None
     if match is None or match.group(1) not in PLAN_SECTIONS:
         raise ExecutionValidationError(["invalid packing decision reference {!r}".format(reference)])
     entries = plan.sections[match.group(1)]
@@ -222,6 +225,38 @@ def _decision_entry(plan: PackingPlan, reference: str) -> Any:
     if index >= len(entries):
         raise ExecutionValidationError(["unknown packing decision {!r}".format(reference)])
     return match.group(1), entries[index]
+
+
+def quantity_packing_counts(
+    plan: PackingPlan,
+    plans: Sequence[PackingPlan],
+    actions: Sequence[ExecutionAction],
+) -> Dict[str, int]:
+    """Read the latest confirmed counts, including rows retained in a plan revision."""
+
+    def rows(plan: PackingPlan) -> Dict[str, tuple]:
+        return {
+            "{}:{}".format(section, index): (section, entry.requirement, entry.container, entry.leg)
+            for section in QUANTITY_PACKING_SECTIONS
+            for index, entry in enumerate(plan.sections[section], 1)
+        }
+
+    plan_rows = {value.id: rows(value) for value in plans if value.mode == "quantity"}
+    target = plan_rows[plan.id]
+    target_keys = list(target.values())
+    unique_rows = {key: ref for ref, key in target.items() if target_keys.count(key) == 1}
+    counts = {}
+    for action in actions:
+        if action.packed_quantity is None or action.state != "applied":
+            continue
+        if action.packing_plan == plan.id:
+            counts[action.decision] = action.packed_quantity
+            continue
+        source = plan_rows.get(action.packing_plan, {})
+        key = source.get(action.decision)
+        if key in unique_rows and list(source.values()).count(key) == 1:
+            counts[unique_rows[key]] = action.packed_quantity
+    return counts
 
 
 def _parse_store(raw: Any, schema: Any, data_dir: Path) -> TripExecutionCatalog:
@@ -360,11 +395,36 @@ def _parse_store(raw: Any, schema: Any, data_dir: Path) -> TripExecutionCatalog:
                 errors.append("{} must identify an item or description".format(action_label))
                 action_valid = False
             decision = raw_action.get("decision")
+            action_plan_id = raw_action.get("packing_plan")
+            packed_quantity = raw_action.get("packed_quantity")
+            decision_plan = plan
+            if action_plan_id is not None or packed_quantity is not None:
+                decision_plan = None
+                if isinstance(action_plan_id, str):
+                    try:
+                        decision_plan = plans.get(action_plan_id)
+                    except LookupError:
+                        pass
+                if (
+                    decision_plan is None or decision_plan.trip != trip_id
+                    or decision_plan.status != "confirmed" or decision_plan.mode != "quantity"
+                    or kind != "packed" or item is not None or not isinstance(decision, str)
+                    or type(packed_quantity) is not int or packed_quantity < 0
+                    or raw_action.get("source") is not None or raw_action.get("destination") is not None
+                ):
+                    errors.append("{} has an invalid quantity packing outcome".format(action_label))
+                    action_valid = False
             if decision is not None:
                 try:
-                    _section, planned_entry = _decision_entry(plan, decision) if plan else (None, None)
+                    section, planned_entry = _decision_entry(decision_plan, decision) if decision_plan else (None, None)
                     if planned_entry and item != planned_entry.item:
                         errors.append("{} item does not match packing decision".format(action_label))
+                        action_valid = False
+                    if planned_entry and type(packed_quantity) is int and (
+                        section not in QUANTITY_PACKING_SECTIONS or packed_quantity > planned_entry.quantity
+                        or description != planned_entry.requirement
+                    ):
+                        errors.append("{} count does not match its quantity packing decision".format(action_label))
                         action_valid = False
                 except ExecutionValidationError as exc:
                     errors.extend("{}: {}".format(action_label, error) for error in exc.errors)
@@ -444,7 +504,7 @@ def _parse_store(raw: Any, schema: Any, data_dir: Path) -> TripExecutionCatalog:
                 actions.append(
                     ExecutionAction(
                         action_id, action_time, kind, item, description, decision, leg,
-                        source, destination, reason, tuple(states),
+                        source, destination, reason, tuple(states), action_plan_id, packed_quantity,
                     )
                 )
             else:
@@ -519,7 +579,7 @@ def load_trip_execution(execution_id: str, data_dir: Optional[Path] = None) -> T
 
 
 def _action_to_raw(action: ExecutionAction) -> Dict[str, Any]:
-    return {
+    raw = {
         "id": action.id,
         "timestamp": action.timestamp,
         "kind": action.kind,
@@ -535,6 +595,9 @@ def _action_to_raw(action: ExecutionAction) -> Dict[str, Any]:
             for state in action.states
         ],
     }
+    if action.packed_quantity is not None:
+        raw.update(packing_plan=action.packing_plan, packed_quantity=action.packed_quantity)
+    return raw
 
 
 def _execution_to_raw(execution: TripExecution) -> Dict[str, Any]:
@@ -655,38 +718,85 @@ def begin_trip_execution(
     return _mutate_executions(data_dir, update).get(execution_id)
 
 
-def _append_action(execution_id: str, action: ExecutionAction, data_dir: Optional[Path]) -> TripExecution:
+def _append_actions(
+    execution_id: str, actions: Sequence[ExecutionAction], data_dir: Optional[Path]
+) -> TripExecution:
     def add(raw_executions: List[Dict[str, Any]], catalog: TripExecutionCatalog) -> None:
         execution = catalog.get(execution_id)
         if execution.status not in ("preparing", "in_progress", "reconciling"):
             raise ExecutionValidationError(["execution status does not accept actions"])
-        if any(existing.id == action.id for existing in execution.actions):
-            raise ExecutionValidationError(["action {!r} already exists".format(action.id)])
+        existing_ids = {action.id for action in execution.actions}
+        for action in actions:
+            if action.id in existing_ids:
+                raise ExecutionValidationError(["action {!r} already exists".format(action.id)])
+            existing_ids.add(action.id)
         raw = next(value for value in raw_executions if value["id"] == execution_id)
-        raw["actions"].append(_action_to_raw(action))
+        raw["actions"].extend(_action_to_raw(action) for action in actions)
 
     return _mutate_executions(data_dir, add).get(execution_id)
 
 
-def _finish_action(
+def _finish_actions(
     execution_id: str,
-    action_id: str,
-    status: str,
+    outcomes: Mapping[str, Tuple[str, Optional[str]]],
     timestamp: str,
-    notes: Optional[str],
     data_dir: Optional[Path],
 ) -> TripExecution:
     def finish(raw_executions: List[Dict[str, Any]], catalog: TripExecutionCatalog) -> None:
-        action = next(
-            (value for value in catalog.get(execution_id).actions if value.id == action_id), None
-        )
-        if action is None or action.state != "confirmed":
+        pending = {action.id for action in catalog.get(execution_id).actions if action.state == "confirmed"}
+        if not outcomes.keys() <= pending:
             raise ExecutionValidationError(["action must be pending confirmation before finishing"])
         raw_execution = next(value for value in raw_executions if value["id"] == execution_id)
-        raw_action = next(value for value in raw_execution["actions"] if value["id"] == action_id)
-        raw_action["states"].append({"timestamp": timestamp, "status": status, "notes": notes})
+        for raw_action in raw_execution["actions"]:
+            if raw_action["id"] in outcomes:
+                status, notes = outcomes[raw_action["id"]]
+                raw_action["states"].append({"timestamp": timestamp, "status": status, "notes": notes})
 
     return _mutate_executions(data_dir, finish).get(execution_id)
+
+
+def record_quantity_packing(
+    execution_id: str,
+    action_id: str,
+    plan: PackingPlan,
+    decision: str,
+    quantity: int,
+    *,
+    expected_quantity: int,
+    confirmed: bool = False,
+    data_dir: Optional[Path] = None,
+) -> TripExecution:
+    """Log a confirmed category count without changing physical inventory."""
+
+    if not confirmed:
+        raise ExecutionConfirmationRequiredError(["confirmation required to record a packed count"])
+    section, entry = _decision_entry(plan, decision)
+    if plan.status != "confirmed" or plan.mode != "quantity" or section not in QUANTITY_PACKING_SECTIONS:
+        raise ExecutionValidationError(["a confirmed quantity packing row is required"])
+    if type(quantity) is not int or not 0 <= quantity <= entry.quantity:
+        raise ExecutionValidationError(["packed count must be between zero and the planned quantity"])
+
+    def apply(raw_executions: List[Dict[str, Any]], catalog: TripExecutionCatalog) -> None:
+        execution = catalog.get(execution_id)
+        if execution.trip != plan.trip or execution.status not in ("preparing", "in_progress", "reconciling"):
+            raise ExecutionValidationError(["trip execution does not accept this packed count"])
+        plans = load_packing_plans(data_dir).plans
+        current = quantity_packing_counts(plan, plans, execution.actions).get(decision, 0)
+        if current == quantity:
+            return
+        if current != expected_quantity:
+            raise ExecutionValidationError(["the packed count changed since it was loaded"])
+        action_time = _timestamp()
+        action = ExecutionAction(
+            action_id, action_time, "packed", None, entry.requirement, decision, entry.leg,
+            None, None, "Confirmed packed count changed from {} to {}.".format(current, quantity),
+            (ActionState(action_time, "confirmed"), ActionState(action_time, "applied")),
+            packing_plan=plan.id, packed_quantity=quantity,
+        )
+        raw = next(value for value in raw_executions if value["id"] == execution_id)
+        raw["actions"].append(_action_to_raw(action))
+
+    return _mutate_executions(data_dir, apply).get(execution_id)
 
 
 def record_execution_action(
@@ -729,7 +839,7 @@ def record_execution_action(
         action_id, action_time, kind, item, description, decision, leg, source, destination,
         reason, (ActionState(action_time, "confirmed", None),),
     )
-    _append_action(execution.id, action, data_dir)
+    _append_actions(execution.id, (action,), data_dir)
     try:
         if source is not None:
             move_items(
@@ -741,9 +851,9 @@ def record_execution_action(
             if item is None:
                 raise ExecutionValidationError(["{} action requires an item".format(kind)])
             update_item_status(item, STATUS_BY_KIND[kind], confirmed=True, data_dir=data_dir)
-        return _finish_action(execution.id, action.id, "applied", action_time, None, data_dir)
+        return _finish_actions(execution.id, {action.id: ("applied", None)}, action_time, data_dir)
     except Exception as exc:
-        _finish_action(execution.id, action.id, "failed", action_time, str(exc), data_dir)
+        _finish_actions(execution.id, {action.id: ("failed", str(exc))}, action_time, data_dir)
         raise
 
 
@@ -955,7 +1065,7 @@ def confirm_packing_decisions(
     plan = plan_snapshot or load_packing_plan(execution.packing_plan, data_dir)
     decision_actions: Dict[str, List[ExecutionAction]] = {}
     for action in execution.actions:
-        if action.decision and action.state != "failed":
+        if action.decision and action.packing_plan is None and action.state != "failed":
             decision_actions.setdefault(action.decision, []).append(action)
     inventory = inventory_snapshot or load_inventory(data_dir)
     container_ids = {
@@ -983,7 +1093,7 @@ def confirm_packing_decisions(
     existing_decisions = {
         action.decision
         for action in execution.actions
-        if action.decision and action.state != "failed"
+        if action.decision and action.packing_plan is None and action.state != "failed"
     }
     repeated = [decision for decision in fresh if decision in existing_decisions]
     if repeated:
@@ -1228,10 +1338,9 @@ def recover_pending_execution_actions(
     return _mutate_executions(data_dir, finish_pending).get(execution_id)
 
 
-def record_purchased_item(
+def record_purchased_items(
     execution_id: str,
-    action_id: str,
-    item_id: str,
+    action_items: Mapping[str, str],
     definition_id: str,
     current_location: str,
     *,
@@ -1250,22 +1359,42 @@ def record_purchased_item(
 ) -> TripExecution:
     if not confirmed:
         raise ExecutionConfirmationRequiredError(["confirmation required to register purchase"])
+    if not action_items or len(set(action_items.values())) != len(action_items):
+        raise ExecutionValidationError(["purchase requires unique physical item IDs"])
     action_time = _timestamp(timestamp)
-    action = ExecutionAction(
-        action_id, action_time, "purchased", item_id, name, None, leg, None, None, reason,
-        (ActionState(action_time, "confirmed", None),),
+    actions = tuple(
+        ExecutionAction(
+            action_id, action_time, "purchased", item_id, name, None, leg, None, None, reason,
+            (ActionState(action_time, "confirmed", None),),
+        )
+        for action_id, item_id in action_items.items()
     )
-    _append_action(execution_id, action, data_dir)
+    _append_actions(execution_id, actions, data_dir)
     try:
-        register_purchased_item(
-            item_id, definition_id, current_location, confirmed=True, data_dir=data_dir,
+        register_purchased_items(
+            tuple(action_items.values()), definition_id, current_location, confirmed=True, data_dir=data_dir,
             name=name, item_type=item_type, attributes=attributes, uses=uses,
             preferred_location=preferred_location, condition=condition, notes=notes,
         )
-        return _finish_action(execution_id, action_id, "applied", action_time, None, data_dir)
     except Exception as exc:
-        _finish_action(execution_id, action_id, "failed", action_time, str(exc), data_dir)
+        _finish_actions(execution_id, dict.fromkeys(action_items, ("failed", str(exc))), action_time, data_dir)
         raise
+    return _finish_actions(execution_id, dict.fromkeys(action_items, ("applied", None)), action_time, data_dir)
+
+
+def record_purchased_item(
+    execution_id: str,
+    action_id: str,
+    item_id: str,
+    definition_id: str,
+    current_location: str,
+    **kwargs: Any
+) -> TripExecution:
+    """Register one retained purchase in the trip ledger and inventory."""
+
+    return record_purchased_items(
+        execution_id, {action_id: item_id}, definition_id, current_location, **kwargs
+    )
 
 
 def review_reconciliation(

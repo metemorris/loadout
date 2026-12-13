@@ -8,6 +8,7 @@ from typing import Any, Dict, Mapping, Sequence
 
 from fastapi import HTTPException
 
+from inventory_toolkit.execution import quantity_packing_counts
 from inventory_toolkit.models import PhysicalItem
 from inventory_toolkit.repository import CatalogSnapshot
 from inventory_toolkit.trips import TripNotFoundError
@@ -162,6 +163,10 @@ def trip_detail_payload(trip_id: str, snapshot: CatalogSnapshot) -> Dict[str, An
         ],
         "plans": [plain(plan) for plan in plans],
         "executions": [plain(execution) for execution in executions],
+        "quantityPackedCounts": {
+            plan.id: quantity_packing_counts(plan, plans, executions[0].actions)
+            for plan in plans if plan.mode == "quantity" and executions
+        },
         "items": [
             item_payload(item) for item in inventory.items if item.id in referenced_item_ids
         ],

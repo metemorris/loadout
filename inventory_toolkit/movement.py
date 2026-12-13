@@ -284,8 +284,8 @@ def update_item_status(
         return ItemStateResult(updated, True)
 
 
-def _register_new_item(
-    item_id: str,
+def _register_new_items(
+    item_ids: Sequence[str],
     definition_id: str,
     current_location: str,
     *,
@@ -299,14 +299,15 @@ def _register_new_item(
     status: Optional[str] = None,
     notes: Optional[str] = None,
     source_notes: str,
-) -> ItemStateResult:
+) -> Tuple[ItemStateResult, ...]:
+    if not item_ids or len(set(item_ids)) != len(item_ids):
+        raise MovementError("provide one or more unique physical item IDs")
     directory = _data_directory(data_dir)
     lock_path = directory / ".inventory.lock"
     with lock_path.open("a+", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         inventory = load_inventory(directory)
-        if any(item.id == item_id for item in inventory.items):
-            raise MovementError("physical item {!r} already exists".format(item_id))
+        existing_ids = {item.id for item in inventory.items}
         location_id = inventory.resolve_location(current_location).id
         preferred_id = inventory.resolve_location(preferred_location or location_id).id
         path = directory / "clothes.yaml"
@@ -316,8 +317,11 @@ def _register_new_item(
         source_ids = {
             source["id"] for definition in raw["definitions"] for source in definition["sources"]
         }
-        if item_id in source_ids:
-            raise MovementError("inventory source id {!r} already exists".format(item_id))
+        for item_id in item_ids:
+            if item_id in existing_ids:
+                raise MovementError("physical item {!r} already exists".format(item_id))
+            if item_id in source_ids:
+                raise MovementError("inventory source id {!r} already exists".format(item_id))
         definition = definitions.get(definition_id)
         if definition is None:
             if not isinstance(name, str) or not name.strip():
@@ -340,17 +344,15 @@ def _register_new_item(
                     definition_id
                 )
             )
-        definition["sources"].append(
-            {
+        for item_id in item_ids:
+            definition["sources"].append({
                 "id": item_id,
                 "original_location": location_id,
                 "original_quantity": 1,
                 "original_condition": condition,
                 "notes": source_notes,
-            }
-        )
-        raw["instances"].append(
-            {
+            })
+            raw["instances"].append({
                 "id": item_id,
                 "definition": definition_id,
                 "source": item_id,
@@ -360,11 +362,47 @@ def _register_new_item(
                 "status": status,
                 "notes": notes,
                 "movements": [],
-            }
-        )
+            })
         payload = _validated_yaml(raw, directory)
         _atomic_replace(path, payload)
-        return ItemStateResult(load_inventory(directory).resolve_item(item_id), True)
+        updated = load_inventory(directory)
+        return tuple(ItemStateResult(updated.resolve_item(item_id), True) for item_id in item_ids)
+
+
+def register_inventory_items(
+    item_ids: Sequence[str],
+    definition_id: str,
+    current_location: str,
+    *,
+    confirmed: bool = False,
+    **kwargs: Any
+) -> Tuple[ItemStateResult, ...]:
+    """Register a group of confirmed physical copies in one inventory write."""
+
+    if not confirmed:
+        raise StateConfirmationRequiredError("confirmation required to register inventory items")
+    return _register_new_items(
+        item_ids, definition_id, current_location,
+        source_notes="Added through the confirmed inventory workflow.", **kwargs
+    )
+
+
+def register_purchased_items(
+    item_ids: Sequence[str],
+    definition_id: str,
+    current_location: str,
+    *,
+    confirmed: bool = False,
+    **kwargs: Any
+) -> Tuple[ItemStateResult, ...]:
+    """Register retained purchases sharing an item definition in one write."""
+
+    if not confirmed:
+        raise StateConfirmationRequiredError("confirmation required to register purchased items")
+    return _register_new_items(
+        item_ids, definition_id, current_location,
+        source_notes="Purchased during trip execution.", **kwargs
+    )
 
 
 def register_inventory_item(
@@ -389,10 +427,11 @@ def register_inventory_item(
         raise StateConfirmationRequiredError(
             "confirmation required to register inventory item {!r}".format(item_id)
         )
-    return _register_new_item(
-        item_id,
+    return register_inventory_items(
+        (item_id,),
         definition_id,
         current_location,
+        confirmed=confirmed,
         data_dir=data_dir,
         name=name,
         item_type=item_type,
@@ -402,8 +441,7 @@ def register_inventory_item(
         condition=condition,
         status=status,
         notes=notes,
-        source_notes="Added through the confirmed inventory workflow.",
-    )
+    )[0]
 
 
 def register_purchased_item(
@@ -428,10 +466,11 @@ def register_purchased_item(
         raise StateConfirmationRequiredError(
             "confirmation required to register purchased item {!r}".format(item_id)
         )
-    return _register_new_item(
-        item_id,
+    return register_purchased_items(
+        (item_id,),
         definition_id,
         current_location,
+        confirmed=confirmed,
         data_dir=data_dir,
         name=name,
         item_type=item_type,
@@ -441,5 +480,4 @@ def register_purchased_item(
         condition=condition,
         status=status,
         notes=notes,
-        source_notes="Purchased during trip execution.",
-    )
+    )[0]

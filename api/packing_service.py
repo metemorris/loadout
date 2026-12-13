@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -74,13 +75,9 @@ def replace_draft_entry(
         entries.pop(entry_index - 1)
     else:
         entries[entry_index - 1] = replacement
-    return PackingPlan(
-        id=plan.id,
-        trip=plan.trip,
-        status=plan.status,
-        created_at=plan.created_at,
+    return replace(
+        plan,
         sections={name: tuple(values) for name, values in sections.items()},
-        notes=plan.notes,
     )
 
 
@@ -93,12 +90,11 @@ def editable_plan(plan: PackingPlan) -> PackingPlan:
         raise PackingValidationError(
             ["only draft or confirmed packing plans can be edited"]
         )
-    return PackingPlan(
+    return replace(
+        plan,
         id="{}-ui-rev-{}".format(plan.id, uuid.uuid4().hex[:8]),
-        trip=plan.trip,
         status="draft",
         created_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-        sections=plan.sections,
         notes="UI revision of {}. {}".format(plan.id, plan.notes or "").strip(),
     )
 

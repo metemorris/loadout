@@ -8,7 +8,7 @@ import fcntl
 import os
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -29,6 +29,7 @@ ATTRIBUTE_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 MATCHER_FIELDS = {"category", "any"}
 CLAUSE_FIELDS = {"types", "tags", "attributes"}
 PLAN_FIELDS = {"id", "trip", "status", "created_at", "sections", "notes"}
+PLAN_MODES = ("precise", "quantity")
 ENTRY_FIELDS = {
     "item", "requirement", "leg", "container", "source", "destination", "quantity", "reason",
 }
@@ -182,6 +183,7 @@ class PackingPlan:
     created_at: str
     sections: Mapping[str, Tuple[PackingPlanEntry, ...]]
     notes: Optional[str] = None
+    mode: str = "precise"
 
 
 class PackingPlanCatalog:
@@ -634,7 +636,11 @@ def _parse_plan_store(
         if not isinstance(value, dict):
             errors.append("{} must be a mapping".format(label))
             continue
-        valid = _check_fields(value, _required(schema, "packing_plans", errors), PLAN_FIELDS, label, errors)
+        valid = _check_fields(value, _required(schema, "packing_plans", errors), PLAN_FIELDS | {"mode"}, label, errors)
+        mode = value.get("mode", "precise")
+        if mode not in PLAN_MODES:
+            errors.append("{} has unknown mode {!r}".format(label, mode))
+            valid = False
         plan_id = value.get("id")
         if not isinstance(plan_id, str) or not ID_PATTERN.fullmatch(plan_id):
             errors.append("{} has invalid id {!r}".format(label, plan_id))
@@ -709,7 +715,11 @@ def _parse_plan_store(
                 if item is None and requirement is None:
                     errors.append("{} must identify an item or requirement".format(entry_label))
                     entry_valid = False
-                if section == "missing":
+                if mode == "quantity":
+                    if item is not None or requirement is None:
+                        errors.append("{} quantity entries require a category and no physical item".format(entry_label))
+                        entry_valid = False
+                elif section == "missing":
                     if item is not None or requirement is None:
                         errors.append("{} missing entries require a category and no item".format(entry_label))
                         entry_valid = False
@@ -735,19 +745,19 @@ def _parse_plan_store(
                     if location_id is not None and location_id not in known_locations:
                         errors.append("{} has unknown {} {!r}".format(entry_label, field, location_id))
                         entry_valid = False
-                if section == "move_between_legs" and (source is None or destination is None):
+                if mode == "precise" and section == "move_between_legs" and (source is None or destination is None):
                     errors.append("{} requires source and destination".format(entry_label))
                     entry_valid = False
-                if section == "leave_at_destination" and destination is None:
+                if mode == "precise" and section == "leave_at_destination" and destination is None:
                     errors.append("{} requires destination".format(entry_label))
                     entry_valid = False
-                if section == "pack" and container is None:
+                if mode == "precise" and section == "pack" and container is None:
                     errors.append("{} requires a container".format(entry_label))
                     entry_valid = False
                 if section == "wear_in_transit" and container is not None:
                     errors.append("{} must not specify a container".format(entry_label))
                     entry_valid = False
-                if section == "already_there":
+                if mode == "precise" and section == "already_there":
                     if destination is None:
                         errors.append("{} requires destination".format(entry_label))
                         entry_valid = False
@@ -785,10 +795,10 @@ def _parse_plan_store(
                     )
                 )
                 valid = False
-        packed = {entry.item for entry in section_values["pack"]}
-        worn = {entry.item for entry in section_values["wear_in_transit"]}
-        already_there = {entry.item for entry in section_values["already_there"]}
-        excluded = {entry.item for entry in section_values["do_not_pack"]}
+        packed = {entry.item for entry in section_values["pack"] if entry.item is not None}
+        worn = {entry.item for entry in section_values["wear_in_transit"] if entry.item is not None}
+        already_there = {entry.item for entry in section_values["already_there"] if entry.item is not None}
+        excluded = {entry.item for entry in section_values["do_not_pack"] if entry.item is not None}
         conflicts = (packed | worn) & excluded
         if conflicts:
             errors.append(
@@ -814,6 +824,7 @@ def _parse_plan_store(
                     created_at=value["created_at"],
                     sections=MappingProxyType(section_values),
                     notes=value["notes"],
+                    mode=mode,
                 )
             )
     if errors:
@@ -900,7 +911,7 @@ def _entry_to_raw(entry: PackingPlanEntry) -> Dict[str, Any]:
 
 
 def _plan_to_raw(plan: PackingPlan) -> Dict[str, Any]:
-    return {
+    raw = {
         "id": plan.id,
         "trip": plan.trip,
         "status": plan.status,
@@ -911,6 +922,9 @@ def _plan_to_raw(plan: PackingPlan) -> Dict[str, Any]:
         },
         "notes": plan.notes,
     }
+    if plan.mode != "precise":
+        raw["mode"] = plan.mode
+    return raw
 
 
 def _atomic_replace(path: Path, payload: str) -> None:
@@ -945,6 +959,9 @@ def save_packing_plan(
     plan: PackingPlan,
     *,
     replace_existing: bool = False,
+    expected_plan: Optional[PackingPlan] = None,
+    activate_draft: bool = False,
+    expected_active_plan_id: Optional[str] = None,
     data_dir: Optional[Path] = None,
 ) -> PackingPlan:
     """Validate and save a recommendation without writing possession state."""
@@ -967,6 +984,16 @@ def save_packing_plan(
                 ["packing plan {!r} already exists; replacement must be explicit".format(plan.id)]
             )
         existing_plan = catalog.get(plan.id) if plan.id in existing else None
+        if expected_plan is not None and (expected_plan.id not in existing or catalog.get(expected_plan.id) != expected_plan):
+            raise PackingValidationError(["packing plan changed since it was loaded"])
+        if activate_draft:
+            if plan.status != "draft":
+                raise PackingValidationError(["only draft plans can be activated"])
+            active_plan_id = next(
+                (value.id for value in reversed(catalog.plans) if value.trip == plan.trip), None
+            )
+            if active_plan_id != expected_active_plan_id:
+                raise PackingValidationError(["the selected packing plan changed since it was loaded"])
         if existing_plan is not None and existing_plan.status == "confirmed":
             raise PackingValidationError(
                 ["confirmed packing plan {!r} is immutable; create a new plan ID".format(plan.id)]
@@ -974,7 +1001,12 @@ def save_packing_plan(
         raw_plan = _plan_to_raw(plan)
         raw_plans = raw["plans"]
         if plan.id in existing:
-            raw_plans[next(index for index, value in enumerate(raw_plans) if value.get("id") == plan.id)] = raw_plan
+            index = next(index for index, value in enumerate(raw_plans) if value.get("id") == plan.id)
+            if activate_draft:
+                raw_plans.pop(index)
+                raw_plans.append(raw_plan)
+            else:
+                raw_plans[index] = raw_plan
         else:
             raw_plans.append(raw_plan)
         validated = _parse_plan_store(
@@ -1005,15 +1037,9 @@ def confirm_packing_plan(
             ["packing plan {!r} is already {!r}".format(plan_id, plan.status)]
         )
     return save_packing_plan(
-        PackingPlan(
-            id=plan.id,
-            trip=plan.trip,
-            status="confirmed",
-            created_at=plan.created_at,
-            sections=plan.sections,
-            notes=plan.notes,
-        ),
+        replace(plan, status="confirmed"),
         replace_existing=True,
+        expected_plan=plan,
         data_dir=data_dir,
     )
 
@@ -1025,7 +1051,7 @@ def load_packing_plan_document(path: Path) -> PackingPlan:
     if not isinstance(raw, dict):
         raise PackingValidationError(["packing plan input must be a mapping"])
     missing = PLAN_FIELDS - set(raw)
-    extra = set(raw) - PLAN_FIELDS
+    extra = set(raw) - PLAN_FIELDS - {"mode"}
     if missing or extra:
         details = []
         if missing:
@@ -1078,4 +1104,5 @@ def load_packing_plan_document(path: Path) -> PackingPlan:
     return PackingPlan(
         id=raw.get("id"), trip=raw.get("trip"), status=raw.get("status"),
         created_at=raw.get("created_at"), sections=MappingProxyType(parsed_sections), notes=raw.get("notes"),
+        mode=raw.get("mode", "precise"),
     )

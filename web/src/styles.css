@@ -234,3 +234,55 @@ button:focus-visible, input:focus-visible { outline: 1px solid #fff; outline-off
   .mode-button{font-size:0;min-width:48px}.mode-button svg{width:20px}.global-search{width:42px;padding:0;justify-content:center}.global-search input,.global-search button{display:none}.global-search:focus-within{position:absolute;z-index:50;left:12px;right:12px;width:auto;padding:0 12px;justify-content:flex-start}.global-search:focus-within input,.global-search:focus-within button{display:block}.view-title>svg,.view-title>svg:last-child{display:none}.view-title h1{font-size:24px}.view-title p{font-size:10px}.view-stats>div:first-child,.stat-ring{display:none}.category-grid{grid-template-columns:1fr}.category-card.category-essentials{grid-column:auto}.category-card{min-height:300px}.garment-grid-essentials{grid-template-columns:repeat(5,minmax(36px,1fr))}.container-grid{grid-template-columns:1fr}.container-card{min-height:500px}.drawer{width:100vw}.away-indicator{display:none}.packing-summary p,.packing-progress{display:none}.packing-item{align-items:flex-start;flex-wrap:wrap}.packing-item-copy{width:calc(100% - 60px)}.packing-item-actions{width:100%;justify-content:flex-end}.packing-item-copy p{white-space:normal}.add-item-filters{grid-template-columns:1fr}
   .topbar-add-item{width:42px;padding:0}.topbar-add-item span{display:none}.inventory-form-grid{grid-template-columns:1fr}.inventory-form-grid .field-wide{grid-column:auto}
 }
+.trip-plan-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.trip-plan-toolbar > div { display: flex; gap: 4px; }
+.trip-plan-toolbar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid #333;
+  border-radius: 5px;
+  background: #101010;
+  color: #aaa;
+  cursor: pointer;
+  font-size: 11px;
+}
+.trip-plan-toolbar button[aria-pressed="true"] {
+  background: #152114;
+  border-color: #567850;
+  color: #bce9b6;
+}
+.trip-plan-toolbar button:disabled { cursor: default; }
+.trip-plan-toolbar .trip-purchase-button { margin-left: auto; }
+.quantity-amount {
+  display: grid;
+  place-items: center;
+  min-width: 36px;
+  height: 36px;
+  border: 1px solid #333;
+  border-radius: 5px;
+  color: #bce9b6;
+  font-variant-numeric: tabular-nums;
+}
+.quantity-notes { padding: 10px 16px; color: #b5b5b5; font-size: 12px; }
+.quantity-notes summary { cursor: pointer; }
+.quantity-notes p { margin: 8px 0 0; line-height: 1.5; }
+.quantity-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  align-items: end;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid #2a2a2a;
+}
+.quantity-form .quantity-reason { grid-column: 1 / -1; }
+.quantity-form .packing-item-actions { grid-column: 1 / -1; }

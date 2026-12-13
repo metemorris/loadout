@@ -12,11 +12,14 @@ from inventory_toolkit.execution import (
     confirm_packing_decisions,
     create_trip_execution,
     load_trip_executions,
+    quantity_packing_counts,
     record_execution_action,
+    record_quantity_packing,
 )
 from inventory_toolkit.loader import load_inventory
 from inventory_toolkit.movement import MovementError, plan_movement
 from inventory_toolkit.packing import (
+    PackingPlanEntry,
     PackingPlanNotFoundError,
     PackingValidationError,
     confirm_packing_plan,
@@ -32,11 +35,60 @@ from ..packing_service import (
     replace_draft_entry,
     snapshot_with_plan,
 )
-from ..requests import PackingActionRequest, PackingBatchRequest
+from ..requests import PackingActionRequest, PackingBatchRequest, QuantityPackingRequest
 from ..serializers import item_payload, plain, trip_detail_payload
 
 
 router = APIRouter(prefix="/api/trips")
+
+
+@router.put("/{trip_id}/quantity-packing")
+def update_quantity_packing(
+    trip_id: str,
+    request: QuantityPackingRequest,
+    context: ApiContext = Depends(get_context),
+) -> Dict[str, Any]:
+    """Save a user-confirmed packed count for one row on the selected plan."""
+
+    if not request.confirmed:
+        raise HTTPException(status_code=428, detail="Explicit confirmation is required")
+    try:
+        snapshot = context.snapshot()
+        trip = snapshot.trips.get(trip_id)
+        plan = snapshot.plans.get(request.plan_id)
+        plans = [value for value in snapshot.plans.plans if value.trip == trip.id]
+        if trip.status in {"completed", "cancelled"} or plan.mode != "quantity" or not plans or plans[-1] != plan:
+            raise PackingValidationError(["select the current quantity plan for an open trip"])
+        entries = plan.sections[request.section]
+        expected_entry = PackingPlanEntry(**request.expected_entry.model_dump())
+        if request.entry_index > len(entries) or entries[request.entry_index - 1] != expected_entry:
+            raise PackingValidationError(["this row changed since it was loaded"])
+        if request.quantity > expected_entry.quantity:
+            raise PackingValidationError(["packed count cannot exceed the planned quantity"])
+        decision = "{}:{}".format(request.section, request.entry_index)
+        execution = next((value for value in snapshot.executions.executions if value.trip == trip.id), None)
+        current = quantity_packing_counts(plan, plans, execution.actions if execution else ()).get(decision, 0)
+        if request.quantity == current:
+            return trip_detail_payload(trip.id, snapshot)
+        if request.expected_quantity != current:
+            raise ExecutionValidationError(["the packed count changed since it was loaded"])
+        data_dir = context.durable_data_dir()
+        if plan.status == "draft":
+            if not request.confirm_plan:
+                raise HTTPException(status_code=428, detail="Confirm the packing plan before recording a count")
+            plan = save_packing_plan(
+                replace(plan, status="confirmed"), replace_existing=True, expected_plan=plan, data_dir=data_dir,
+            )
+        execution = execution or _create_execution(trip.id, plan.id, data_dir)
+        record_quantity_packing(
+            execution.id, "ui-quantity-{}".format(uuid.uuid4().hex), plan, decision, request.quantity,
+            expected_quantity=request.expected_quantity, confirmed=True, data_dir=data_dir,
+        )
+        return trip_detail_payload(trip.id, context.snapshot())
+    except (PackingPlanNotFoundError, TripNotFoundError, LookupError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (PackingValidationError, ExecutionValidationError) as exc:
+        raise domain_conflict(exc) from exc
 
 
 @router.post("/{trip_id}/packing-batch")
@@ -56,6 +108,8 @@ def packing_batch(
         plan = snapshot.plans.get(request.plan_id)
         if plan.trip != trip.id:
             raise PackingValidationError(["packing plan does not belong to this trip"])
+        if plan.mode != "precise":
+            raise PackingValidationError(["physical packing requires a precise packing plan"])
         existing_execution = next(
             (
                 value for value in snapshot.executions.executions if value.trip == trip.id
@@ -280,7 +334,7 @@ def packing_action(
         execution = execution or execution_for_trip(
             trip.id, plan.id, data_dir=data_dir, create=True
         )
-        if any(action.decision == decision for action in execution.actions):
+        if any(action.decision == decision and action.packing_plan is None for action in execution.actions):
             raise ExecutionValidationError(["this packing decision already has an outcome"])
 
         _record_packing_action(
