@@ -3,25 +3,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 from typing import Optional, Protocol, Sequence, Tuple
 
-from .execution import TripExecutionCatalog, load_trip_executions
-from .loader import load_inventory
+from .catalog import CatalogReader
+from .execution import TripExecutionCatalog
 from .models import Movement
 from .movement import (
     ConfirmationRequiredError,
-    MovementError,
     MovementPlan,
     MovementResult,
     move_items,
+    plan_inventory_movement,
     plan_movement,
 )
-from .packing import PackingPlanCatalog, load_packing_plans
+from .packing import PackingPlanCatalog
 from .query import Inventory
-from .trips import TripCatalog, load_trips
+from .trips import TripCatalog
 
 
 @dataclass(frozen=True)
@@ -64,12 +63,8 @@ class YamlCatalogRepository:
         return self._data_dir
 
     def snapshot(self) -> CatalogSnapshot:
-        return CatalogSnapshot(
-            load_inventory(self._data_dir),
-            load_trips(self._data_dir),
-            load_packing_plans(self._data_dir),
-            load_trip_executions(self._data_dir),
-        )
+        reader = CatalogReader(self._data_dir)
+        return CatalogSnapshot(reader.inventory, reader.trips, reader.plans, reader.executions)
 
     def preview_movement(self, item_ids, source, destination, **kwargs) -> MovementPlan:
         return plan_movement(item_ids, source, destination, data_dir=self._data_dir, **kwargs)
@@ -96,36 +91,13 @@ class InMemoryCatalogRepository:
     def snapshot(self) -> CatalogSnapshot:
         return self._snapshot
 
-    @staticmethod
-    def _timestamp() -> str:
-        return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
     def preview_movement(
         self, item_ids: Sequence[str], source: str, destination: str, *,
         reason: Optional[str] = None, update_preferred: bool = False,
     ) -> MovementPlan:
-        ids = tuple(item_ids)
-        if not ids or any(not isinstance(item_id, str) or not item_id for item_id in ids):
-            raise MovementError("at least one physical item ID is required")
-        if len(set(ids)) != len(ids):
-            raise MovementError("physical item IDs must not be repeated")
-        if reason is not None and (not isinstance(reason, str) or not reason.strip()):
-            raise MovementError("reason must be a non-empty string when supplied")
-        inventory = self._snapshot.inventory
-        source_id = inventory.resolve_location(source).id
-        destination_id = inventory.resolve_location(destination).id
-        if source_id == destination_id:
-            raise MovementError("source and destination must differ")
-        wrong_source = [
-            "{} is at {}".format(item_id, inventory.resolve_item(item_id).current_location)
-            for item_id in ids
-            if inventory.resolve_item(item_id).current_location != source_id
-        ]
-        if wrong_source:
-            raise MovementError("movement source check failed; " + "; ".join(wrong_source))
-        return MovementPlan(
-            ids, source_id, destination_id, self._timestamp(),
-            reason.strip() if reason else None, bool(update_preferred),
+        return plan_inventory_movement(
+            self._snapshot.inventory, item_ids, source, destination,
+            reason=reason, update_preferred=update_preferred,
         )
 
     def confirm_movement(

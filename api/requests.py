@@ -1,6 +1,7 @@
 """Validated request bodies accepted by the LoadOut HTTP API."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -17,7 +18,7 @@ class MovementRequest(BaseModel):
 
 
 class InventoryItemRequest(BaseModel):
-    """Create one explicitly confirmed physical inventory possession."""
+    """Create explicitly confirmed physical copies of one item."""
 
     name: str = Field(min_length=1)
     item_type: str = Field(alias="type", min_length=1)
@@ -27,7 +28,13 @@ class InventoryItemRequest(BaseModel):
     uses: List[str] = Field(default_factory=list)
     condition: Optional[str] = None
     notes: Optional[str] = None
+    quantity: int = Field(default=1, strict=True, ge=1, le=100)
     confirmed: bool = False
+
+
+class TripPurchaseRequest(InventoryItemRequest):
+    plan_id: str
+    purchase_id: UUID
 
 
 class PackingActionRequest(BaseModel):
@@ -49,11 +56,19 @@ class PackingDecisionRequest(BaseModel):
     entry_index: int = Field(ge=1)
 
 
+class PackingSelection(PackingDecisionRequest):
+    """New clients send the physical move shown in the confirmation dialog."""
+
+    item_id: Optional[str] = None
+    source: Optional[str] = None
+    destination: Optional[str] = None
+
+
 class PackingBatchRequest(BaseModel):
     """Confirm multiple physical packing decisions in one request."""
 
     plan_id: str
-    decisions: List[PackingDecisionRequest] = Field(min_length=1)
+    decisions: List[PackingSelection] = Field(min_length=1)
     confirmed: bool = False
 
 
@@ -68,22 +83,48 @@ class PackingPlanItemRequest(BaseModel):
     confirmed: bool = False
 
 
-class PackingContainerRequest(BaseModel):
+class PackingModeRequest(BaseModel):
+    mode: Literal["precise", "quantity"]
+
+
+class PackingQuantityEntry(BaseModel):
+    item: None = None
+    requirement: str
+    quantity: int = Field(strict=True, ge=1)
+    reason: str
+    container: Optional[str] = None
+    leg: Optional[str] = None
+    source: Optional[str] = None
+    destination: Optional[str] = None
+
+
+class PackingQuantitySectionRequest(BaseModel):
+    entries: List[PackingQuantityEntry]
+    expected_entries: List[PackingQuantityEntry]
+
+
+class QuantityPackingRequest(PackingDecisionRequest):
+    plan_id: str
+    section: Literal["pack", "optional"]
+    expected_entry: PackingQuantityEntry
+    quantity: int = Field(strict=True, ge=0)
+    expected_quantity: int = Field(strict=True, ge=0)
+    confirmed: bool = False
+    confirm_plan: bool = False
+
+
+class PackingContainerRequest(PackingSelection):
     """Assign a plan entry to a different trip container."""
 
     plan_id: str
-    section: str
-    entry_index: int = Field(ge=1)
     container: str
     confirmed: bool = False
 
 
-class PackingUnpackRequest(BaseModel):
+class PackingUnpackRequest(PackingSelection):
     """Return a packed item to its recorded pre-pack source."""
 
     plan_id: str
-    section: str
-    entry_index: int = Field(ge=1)
     confirmed: bool = False
 
 

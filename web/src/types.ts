@@ -118,7 +118,11 @@ export interface PackingPlan {
   created_at: string
   sections: Record<PackingSection, PackingPlanEntry[]>
   notes: string | null
+  mode: PackingMode
 }
+
+export type PackingMode = 'precise' | 'quantity'
+export type QuantityPackingSection = 'pack' | 'optional'
 
 export interface ExecutionAction {
   id: string
@@ -131,6 +135,7 @@ export interface ExecutionAction {
   source: string | null
   destination: string | null
   reason: string
+  packing_plan?: string | null
   states: Array<{ timestamp: string; status: string; notes: string | null }>
 }
 
@@ -150,6 +155,7 @@ export interface TripDetailResponse {
   containers: LocationSummary[]
   plans: PackingPlan[]
   executions: TripExecution[]
+  quantityPackedCounts: Record<string, Record<string, number>>
   items: InventoryItem[]
 }
 
@@ -169,6 +175,7 @@ export interface InventoryCreatePayload {
   uses: string[]
   condition?: string
   notes?: string
+  quantity?: number
 }
 
 export interface PackingBatchResponse {

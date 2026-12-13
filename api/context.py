@@ -6,22 +6,21 @@ import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Optional
 
 from fastapi import HTTPException, Request
 
-from inventory_toolkit.execution import load_trip_executions
-from inventory_toolkit.loader import load_inventory
-from inventory_toolkit.packing import load_packing_plans
 from inventory_toolkit.paths import default_data_directory
-from inventory_toolkit.repository import CatalogRepository, CatalogSnapshot
-from inventory_toolkit.trips import load_trips
+from inventory_toolkit.repository import CatalogRepository, CatalogSnapshot, YamlCatalogRepository
 
 
+_snapshot_lock = Lock()
 SNAPSHOT_FILES = (
     "schema.yaml",
     "clothes.yaml",
     "locations.yaml",
+    "activity_templates.yaml",
     "trips.yaml",
     "packing_plans.yaml",
     "trip_executions.yaml",
@@ -37,29 +36,27 @@ def configured_data_dir() -> Path:
     return default_data_directory()
 
 
-@lru_cache(maxsize=8)
-def _load_snapshot(directory_name: str, signature: tuple) -> CatalogSnapshot:
-    """Load a validated snapshot identified by its source-file signature."""
+@lru_cache(maxsize=1)
+def _load_snapshot(directory: Path, signature: tuple) -> CatalogSnapshot:
+    """The signature is part of the cache key, including atomic file replacements."""
+    return YamlCatalogRepository(directory).snapshot()
 
-    del signature  # It exists solely as the cache invalidation key.
-    directory = Path(directory_name)
-    return CatalogSnapshot(
-        inventory=load_inventory(directory),
-        trips=load_trips(directory),
-        plans=load_packing_plans(directory),
-        executions=load_trip_executions(directory),
-    )
+
+def _signature(path: Path) -> Optional[tuple]:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        # Let the responsible loader report the missing file as a validation error.
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
 def load_snapshot() -> CatalogSnapshot:
-    """Return a cached snapshot, reloading whenever a YAML source changes."""
-
+    """Share one load when the web client requests trips and overview together."""
     directory = configured_data_dir()
-    signature = tuple(
-        (name, (directory / name).stat().st_mtime_ns, (directory / name).stat().st_size)
-        for name in SNAPSHOT_FILES
-    )
-    return _load_snapshot(str(directory), signature)
+    with _snapshot_lock:
+        signature = tuple(_signature(directory / name) for name in SNAPSHOT_FILES)
+        return _load_snapshot(directory, signature)
 
 
 @dataclass(frozen=True)

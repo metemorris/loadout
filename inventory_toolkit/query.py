@@ -98,6 +98,10 @@ class Inventory:
             {definition.id: definition for definition in definitions}
         )
         self._locations_by_id = MappingProxyType({location.id: location for location in locations})
+        by_location: Dict[str, List[PhysicalItem]] = defaultdict(list)
+        for item in self._items:
+            by_location[item.current_location].append(item)
+        self._items_by_location = {key: tuple(group) for key, group in by_location.items()}
         alias_index: Dict[str, Set[str]] = defaultdict(set)
         for location in locations:
             terms = [location.id, location.name, *location.aliases]
@@ -174,7 +178,7 @@ class Inventory:
 
     def list_at_location(self, location: str) -> Tuple[PhysicalItem, ...]:
         location_id = self.resolve_location(location).id
-        return tuple(item for item in self._items if item.current_location == location_id)
+        return self._items_by_location.get(location_id, ())
 
     def list_by_preferred_location(self, location: str) -> Tuple[PhysicalItem, ...]:
         location_id = self.resolve_location(location).id
@@ -189,7 +193,7 @@ class Inventory:
         resolved = self.resolve_location(location)
         if resolved.kind != "travel_container":
             raise ValueError("location {!r} is not a travel container".format(resolved.id))
-        return self.list_at_location(resolved.id)
+        return self._items_by_location.get(resolved.id, ())
 
     def estimate_container_capacity(
         self, location: str, items: Optional[Iterable[PhysicalItem]] = None

@@ -185,6 +185,7 @@ packing_plan_store:
 packing_plans:
   root: list
   required_fields: [id, trip, status, created_at, sections, notes]
+  optional_fields: [mode]
   allowed_statuses: [draft, confirmed]
 
 packing_plan_sections:
@@ -207,6 +208,7 @@ trip_executions:
 trip_execution_actions:
   root: list
   required_fields: [id, timestamp, kind, item, description, decision, leg, source, destination, reason, states]
+  optional_fields: [packing_plan, packed_quantity]
   allowed_kinds: [accepted, packed, used, unused, rejected, transferred, purchased, damaged, discarded, lost, returned, stayed]
 
 trip_execution_action_states:

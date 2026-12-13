@@ -10,9 +10,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, Optional, Tuple
 
-from .loader import load_inventory
+from .catalog import CatalogReader
 from .models import PhysicalItem
-from .requirements import ResolvedTripRequirements, resolve_trip_requirements
+from .query import Inventory
+from .requirements import ResolvedTripRequirements, requirements_for_trip
 from .trips import Trip, TripLeg, load_trip
 
 LAUNDRY_QUESTION_MINIMUM_STAY_DAYS = 4
@@ -85,7 +86,10 @@ def report_missing_planning_information(
 ) -> Tuple[MissingPlanningInformation, ...]:
     """Return only unanswered facts that materially gate future packing logic."""
 
-    trip = load_trip(trip_id, data_dir)
+    return _missing_information(load_trip(trip_id, data_dir))
+
+
+def _missing_information(trip: Trip) -> Tuple[MissingPlanningInformation, ...]:
     missing = []
     if not trip.luggage:
         missing.append(
@@ -144,7 +148,10 @@ def report_missing_planning_information(
 def inspect_trip_readiness(
     trip_id: str, data_dir: Optional[Path] = None
 ) -> TripReadinessReport:
-    trip = load_trip(trip_id, data_dir)
+    return readiness_for_trip(load_trip(trip_id, data_dir))
+
+
+def readiness_for_trip(trip: Trip) -> TripReadinessReport:
     blockers = []
     if trip.status in ("completed", "cancelled"):
         blockers.append(
@@ -156,7 +163,7 @@ def inspect_trip_readiness(
                 ).format(trip.status),
             )
         )
-    missing = report_missing_planning_information(trip_id, data_dir)
+    missing = _missing_information(trip)
     return TripReadinessReport(
         trip_id=trip.id,
         ready=not missing and not blockers,
@@ -170,8 +177,11 @@ def inspect_relevant_inventory_context(
 ) -> InventoryPlanningContext:
     """Summarize possessions available at itinerary origins and in trip luggage."""
 
-    trip = load_trip(trip_id, data_dir)
-    inventory = load_inventory(data_dir)
+    reader = CatalogReader(data_dir)
+    return _inventory_context(reader.trips.get(trip_id), reader.inventory)
+
+
+def _inventory_context(trip: Trip, inventory: Inventory) -> InventoryPlanningContext:
     inventory_location_ids = {location.id for location in inventory.locations}
     departure_ids = []
     for leg in trip.legs:
@@ -209,19 +219,21 @@ def inspect_relevant_inventory_context(
 def load_trip_context(
     trip_id: str, data_dir: Optional[Path] = None
 ) -> TripPlanningContext:
-    """Load all deterministic context needed for the Phase 5 interview."""
+    """Load the itinerary, requirements, inventory and unanswered questions together."""
 
+    reader = CatalogReader(data_dir)
+    trip = reader.trips.get(trip_id)
     return TripPlanningContext(
-        trip=load_trip(trip_id, data_dir),
-        requirements=resolve_trip_requirements(trip_id, data_dir),
-        inventory=inspect_relevant_inventory_context(trip_id, data_dir),
-        readiness=inspect_trip_readiness(trip_id, data_dir),
+        trip=trip,
+        requirements=requirements_for_trip(trip, reader.templates),
+        inventory=_inventory_context(trip, reader.inventory),
+        readiness=readiness_for_trip(trip),
     )
 
 
 def trip_is_ready_for_packing_recommendations(
     trip_id: str, data_dir: Optional[Path] = None
 ) -> bool:
-    """Report readiness only; Phase 5 never generates a recommendation."""
+    """Report readiness without selecting items."""
 
     return inspect_trip_readiness(trip_id, data_dir).ready

@@ -1,6 +1,7 @@
 """Trip reads and packing-plan edit routes."""
 
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any, Dict
 import uuid
 
@@ -11,30 +12,44 @@ from inventory_toolkit.execution import (
     ExecutionValidationError,
     record_execution_action,
     record_execution_movement_batch,
+    record_purchased_items,
 )
+from inventory_toolkit.loader import InventoryValidationError
 from inventory_toolkit.movement import MovementError, plan_movement
 from inventory_toolkit.packing import (
+    PLAN_SECTIONS,
+    UNAVAILABLE_STATUSES,
+    PackingPlan,
     PackingPlanEntry,
     PackingPlanNotFoundError,
     PackingValidationError,
+    confirm_packing_plan,
     save_packing_plan,
 )
 from inventory_toolkit.trips import TripNotFoundError, TripValidationError, update_trip
 
 from ..context import ApiContext, get_context
 from ..errors import domain_conflict
-from ..packing_service import editable_plan, replace_draft_entry, snapshot_with_plan
+from ..packing_service import (
+    check_selection,
+    editable_plan,
+    execution_for_trip,
+    replace_draft_entry,
+    snapshot_with_plan,
+)
 from ..requests import (
     PackingContainerRequest,
+    PackingModeRequest,
     PackingPlanItemRequest,
+    PackingQuantitySectionRequest,
     PackingUnpackRequest,
+    TripPurchaseRequest,
     TripTransferRequest,
 )
 from ..serializers import item_payload, trip_detail_payload, trip_payload
 
 
 router = APIRouter(prefix="/api/trips")
-UNAVAILABLE_ITEM_STATUSES = {"missing", "lost", "loaned", "repair", "discarded"}
 ACTIVE_EXECUTION_STATUSES = {"preparing", "in_progress", "reconciling"}
 
 
@@ -72,6 +87,146 @@ def trip_detail(
     return trip_detail_payload(trip_id, context.snapshot())
 
 
+@router.put("/{trip_id}/packing-mode")
+def change_packing_mode(
+    trip_id: str,
+    request: PackingModeRequest,
+    context: ApiContext = Depends(get_context),
+) -> Dict[str, Any]:
+    """Select the latest plan in this mode or start an empty draft."""
+
+    try:
+        snapshot = context.snapshot()
+        trip = snapshot.trips.get(trip_id)
+        if trip.status in {"completed", "cancelled"}:
+            raise PackingValidationError(["this trip is closed"])
+        plans = [plan for plan in snapshot.plans.plans if plan.trip == trip.id]
+        if plans and plans[-1].mode == request.mode:
+            return trip_detail_payload(trip.id, snapshot)
+        existing = next((plan for plan in reversed(plans) if plan.mode == request.mode), None)
+        draft = editable_plan(existing) if existing is not None else PackingPlan(
+            id="{}-{}-{}".format(trip.id, request.mode, uuid.uuid4().hex[:8]),
+            trip=trip.id,
+            status="draft",
+            created_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+            sections={section: () for section in PLAN_SECTIONS},
+            mode=request.mode,
+        )
+        save_packing_plan(
+            draft,
+            replace_existing=existing is not None and draft.id == existing.id,
+            expected_plan=existing,
+            activate_draft=True,
+            expected_active_plan_id=plans[-1].id if plans else None,
+            data_dir=context.durable_data_dir(),
+        )
+        return trip_detail_payload(trip.id, context.snapshot())
+    except TripNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PackingValidationError as exc:
+        raise domain_conflict(exc) from exc
+
+
+@router.put("/{trip_id}/quantity-plans/{plan_id}/{section}")
+def edit_quantity_section(
+    trip_id: str,
+    plan_id: str,
+    section: str,
+    request: PackingQuantitySectionRequest,
+    context: ApiContext = Depends(get_context),
+) -> Dict[str, Any]:
+    """Save a recommendation section with no physical inventory side effects."""
+
+    try:
+        snapshot = context.snapshot()
+        trip = snapshot.trips.get(trip_id)
+        plan = snapshot.plans.get(plan_id)
+        if trip.status in {"completed", "cancelled"}:
+            raise PackingValidationError(["this trip is closed"])
+        if plan.trip != trip.id or plan.mode != "quantity" or section not in PLAN_SECTIONS:
+            raise PackingValidationError(["unknown quantity plan section for this trip"])
+        expected = tuple(PackingPlanEntry(**entry.model_dump()) for entry in request.expected_entries)
+        if expected != plan.sections[section]:
+            raise PackingValidationError(["this section changed since it was loaded"])
+        entries = tuple(PackingPlanEntry(**entry.model_dump()) for entry in request.entries)
+        draft = editable_plan(plan)
+        saved = save_packing_plan(
+            replace(draft, sections={**draft.sections, section: entries}),
+            replace_existing=draft.id == plan.id,
+            expected_plan=plan,
+            data_dir=context.durable_data_dir(),
+        )
+        return trip_detail_payload(trip.id, snapshot_with_plan(snapshot, saved))
+    except (PackingPlanNotFoundError, TripNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PackingValidationError as exc:
+        raise domain_conflict(exc) from exc
+
+
+@router.post("/{trip_id}/purchases")
+def add_trip_purchase(
+    trip_id: str,
+    request: TripPurchaseRequest,
+    context: ApiContext = Depends(get_context),
+) -> Dict[str, Any]:
+    """Record a confirmed purchase and its individual inventory copies."""
+
+    if not request.confirmed:
+        raise HTTPException(status_code=428, detail="Explicit confirmation is required")
+    try:
+        snapshot = context.snapshot()
+        trip = snapshot.trips.get(trip_id)
+        plan = snapshot.plans.get(request.plan_id)
+        if trip.status in {"completed", "cancelled"} or plan.trip != trip.id:
+            raise ExecutionValidationError(["a packing plan for this open trip is required"])
+        location = snapshot.inventory.resolve_location(request.current_location)
+        preferred = snapshot.inventory.resolve_location(request.preferred_location)
+        if location.kind == "travel_container" and location.id not in trip.luggage:
+            raise ExecutionValidationError(["choose a bag assigned to this trip"])
+        execution = next((value for value in snapshot.executions.executions if value.trip == trip.id), None)
+        purchase = "purchase-{}".format(request.purchase_id.hex)
+        definition = "{}-{}".format(trip.id, purchase)
+        action_items = {
+            "{}-{}".format(purchase, index): "{}-{}".format(definition, index)
+            for index in range(1, request.quantity + 1)
+        }
+        if execution is not None:
+            if execution.packing_plan != plan.id:
+                raise ExecutionValidationError(["choose the confirmed plan used by the trip execution"])
+            existing = [action for action in execution.actions if action.id.startswith(purchase + "-")]
+            if existing:
+                if ({action.id: action.item for action in existing} == action_items
+                        and all(action.state == "applied" for action in existing)):
+                    return trip_detail_payload(trip.id, snapshot)
+                raise ExecutionValidationError(["this purchase submission already has execution records"])
+        data_dir = context.durable_data_dir()
+        if execution is None:
+            if plan.status == "draft":
+                confirm_packing_plan(plan.id, data_dir=data_dir)
+            execution = execution_for_trip(trip.id, plan.id, data_dir=data_dir, create=True)
+        record_purchased_items(
+            execution.id,
+            action_items,
+            definition,
+            location.id,
+            name=request.name,
+            item_type=request.item_type,
+            attributes=request.attributes,
+            uses=request.uses,
+            preferred_location=preferred.id,
+            condition=request.condition,
+            notes=request.notes,
+            reason="Purchase confirmed from the trip view.",
+            confirmed=True,
+            data_dir=data_dir,
+        )
+        return trip_detail_payload(trip.id, context.snapshot())
+    except (PackingPlanNotFoundError, TripNotFoundError, LookupError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ExecutionValidationError, InventoryValidationError, MovementError, PackingValidationError) as exc:
+        raise domain_conflict(exc) from exc
+
+
 @router.get("/{trip_id}/packing-plans/{plan_id}/swap-candidates")
 def swap_candidates(
     trip_id: str,
@@ -99,7 +254,7 @@ def swap_candidates(
                 item for item in snapshot.inventory.items
                 if item.id not in planned_ids
                 and item.type == original.type
-                and (item.status or "") not in UNAVAILABLE_ITEM_STATUSES
+                and (item.status or "") not in UNAVAILABLE_STATUSES
             ),
             key=lambda item: (
                 item.current_location != original.current_location,
@@ -133,6 +288,8 @@ def add_packing_plan_item(
         plan = snapshot.plans.get(request.plan_id)
         if plan.trip != trip.id:
             raise PackingValidationError(["packing plan does not belong to this trip"])
+        if plan.mode != "precise":
+            raise PackingValidationError(["physical items require a precise packing plan"])
         if request.section not in {"pack", "wear_in_transit"}:
             raise PackingValidationError([
                 "items can only be added to pack or wear_in_transit"
@@ -144,7 +301,7 @@ def add_packing_plan_item(
                 "wear_in_transit items must not specify a container"
             ])
         item = snapshot.inventory.resolve_item(request.item_id)
-        if (item.status or "") in UNAVAILABLE_ITEM_STATUSES:
+        if (item.status or "") in UNAVAILABLE_STATUSES:
             raise PackingValidationError(["item is not currently available for packing"])
         if any(
             entry.item == item.id
@@ -174,6 +331,7 @@ def add_packing_plan_item(
         saved = save_packing_plan(
             updated,
             replace_existing=updated.id == plan.id,
+            expected_plan=plan,
             data_dir=context.durable_data_dir(),
         )
         return trip_detail_payload(trip.id, snapshot_with_plan(snapshot, saved))
@@ -231,14 +389,15 @@ def change_packing_plan_container(
             ),
             None,
         )
-        was_packed = execution is not None and any(
+        check_selection(request, item, container_id)
+        is_packed = item.current_location in trip.luggage and execution is not None and any(
             action.item == item.id
             and action.kind == "packed"
             and action.state == "applied"
             for action in execution.actions
         )
         data_dir = context.durable_data_dir()
-        if was_packed and item.current_location != container_id:
+        if is_packed and item.current_location != container_id:
             plan_movement(
                 [item.id],
                 item.current_location,
@@ -255,9 +414,10 @@ def change_packing_plan_container(
         save_packing_plan(
             updated,
             replace_existing=updated.id == plan.id,
+            expected_plan=plan,
             data_dir=data_dir,
         )
-        if was_packed and item.current_location != container_id:
+        if is_packed and item.current_location != container_id:
             record_execution_action(
                 execution.id,
                 "ui-container-transfer-{}".format(uuid.uuid4().hex),
@@ -317,7 +477,7 @@ def unpack_packing_item(
             raise ExecutionValidationError(["item is not currently in trip luggage"])
         original_source = next(
             (
-                action.source for action in execution.actions
+                action.source for action in reversed(execution.actions)
                 if action.item == item.id
                 and action.kind == "packed"
                 and action.state == "applied"
@@ -328,6 +488,7 @@ def unpack_packing_item(
         )
         if original_source is None:
             raise ExecutionValidationError(["packed item has no recorded pre-pack source"])
+        check_selection(request, item, original_source)
         record_execution_action(
             execution.id,
             "ui-unpack-{}".format(uuid.uuid4().hex),

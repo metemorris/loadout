@@ -7,13 +7,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-try:
-    import yaml
-except ImportError as exc:  # pragma: no cover - exercised only before installation
-    raise ImportError(
-        "PyYAML is required; install the project with `python3 -m pip install -e .`"
-    ) from exc
-
+from .catalog import CatalogReader
 from .models import (
     AttributeValue,
     InventorySource,
@@ -23,7 +17,6 @@ from .models import (
     Movement,
     PhysicalItem,
 )
-from .paths import default_data_directory
 from .query import Inventory
 
 ID_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -54,16 +47,6 @@ class InventoryValidationError(ValueError):
     def __init__(self, errors: Iterable[str]):
         self.errors = tuple(errors)
         super().__init__("Inventory validation failed:\n- " + "\n- ".join(self.errors))
-
-
-def _read_yaml(path: Path) -> Any:
-    try:
-        with path.open("r", encoding="utf-8") as handle:
-            return yaml.safe_load(handle)
-    except FileNotFoundError:
-        raise InventoryValidationError(["missing file: {}".format(path)])
-    except yaml.YAMLError as exc:
-        raise InventoryValidationError(["{}: invalid YAML: {}".format(path.name, exc)])
 
 
 def _is_scalar(value: Any) -> bool:
@@ -510,10 +493,12 @@ def _validate_instances(
 def load_inventory(data_dir: Optional[Path] = None) -> Inventory:
     """Load and validate the inventory from *data_dir* without mutating YAML."""
 
-    directory = Path(data_dir) if data_dir is not None else default_data_directory()
-    schema = _read_yaml(directory / "schema.yaml")
-    locations_raw = _read_yaml(directory / "locations.yaml")
-    inventory_raw = _read_yaml(directory / "clothes.yaml")
+    return CatalogReader(data_dir).inventory
+
+
+def parse_inventory(inventory_raw: Any, reader: CatalogReader) -> Inventory:
+    schema = reader.schema
+    locations_raw = reader.locations_raw
     errors: List[str] = []
 
     if not isinstance(schema, dict):

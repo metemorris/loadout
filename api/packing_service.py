@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -12,6 +13,7 @@ from inventory_toolkit.execution import (
     create_trip_execution,
     load_trip_executions,
 )
+from inventory_toolkit.models import PhysicalItem
 from inventory_toolkit.packing import (
     PackingPlan,
     PackingPlanCatalog,
@@ -19,6 +21,17 @@ from inventory_toolkit.packing import (
     PackingValidationError,
 )
 from inventory_toolkit.repository import CatalogSnapshot
+
+from .requests import PackingSelection
+
+
+def check_selection(request: PackingSelection, item: PhysicalItem, destination: str) -> None:
+    """Reject a stale row, source or destination before any write."""
+    expected = request.item_id, request.source, request.destination
+    if expected == (None, None, None):
+        return  # Older clients identify rows by plan, section and index only.
+    if expected != (item.id, item.current_location, destination):
+        raise PackingValidationError(["this item or its location changed since it was selected"])
 
 
 def execution_for_trip(
@@ -74,13 +87,9 @@ def replace_draft_entry(
         entries.pop(entry_index - 1)
     else:
         entries[entry_index - 1] = replacement
-    return PackingPlan(
-        id=plan.id,
-        trip=plan.trip,
-        status=plan.status,
-        created_at=plan.created_at,
+    return replace(
+        plan,
         sections={name: tuple(values) for name, values in sections.items()},
-        notes=plan.notes,
     )
 
 
@@ -93,12 +102,11 @@ def editable_plan(plan: PackingPlan) -> PackingPlan:
         raise PackingValidationError(
             ["only draft or confirmed packing plans can be edited"]
         )
-    return PackingPlan(
+    return replace(
+        plan,
         id="{}-ui-rev-{}".format(plan.id, uuid.uuid4().hex[:8]),
-        trip=plan.trip,
         status="draft",
         created_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-        sections=plan.sections,
         notes="UI revision of {}. {}".format(plan.id, plan.notes or "").strip(),
     )
 

@@ -8,7 +8,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
 
-from .loader import InventoryValidationError, load_inventory
+from .catalog import CatalogReader
 from .execution import (
     RECONCILIATION_TOPICS,
     TripExecution,
@@ -25,13 +25,13 @@ from .execution import (
     recover_pending_execution_actions,
     review_reconciliation,
 )
+from .loader import InventoryValidationError
 from .models import InventoryCount, ItemDefinition, Location, LocationSummary, Movement, PhysicalItem, Query
 from .movement import ConfirmationRequiredError, MovementPlan, move_items
 from .packing import (
     PLAN_SECTIONS,
     PackingCandidate,
     PackingPlan,
-    PackingValidationError,
     RequirementMatch,
     WholeTripPackingContext,
     compile_packing_context,
@@ -39,7 +39,6 @@ from .packing import (
     load_packing_plan,
     load_packing_plan_document,
     load_packing_plans,
-    load_requirement_matchers,
     match_trip_requirements,
     save_packing_plan,
 )
@@ -394,6 +393,7 @@ def _packing_plan_dict(plan: PackingPlan) -> Dict[str, Any]:
         "id": plan.id,
         "trip": plan.trip,
         "status": plan.status,
+        "mode": plan.mode,
         "created_at": plan.created_at,
         "sections": {
             section: [
@@ -434,6 +434,8 @@ def _execution_dict(execution: TripExecution) -> Dict[str, Any]:
                 "source": action.source,
                 "destination": action.destination,
                 "reason": action.reason,
+                **({"packing_plan": action.packing_plan, "packed_quantity": action.packed_quantity}
+                   if action.packed_quantity is not None else {}),
                 "state": action.state,
                 "states": [
                     {"timestamp": state.timestamp, "status": state.status, "notes": state.notes}
@@ -938,23 +940,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        inventory = load_inventory(args.data_dir)
-
+        reader = CatalogReader(args.data_dir)
         if args.command == "validate":
-            trip_catalog = load_trips(args.data_dir)
-            template_catalog = load_requirement_templates(args.data_dir)
-            matcher_catalog = load_requirement_matchers(args.data_dir)
-            plan_catalog = load_packing_plans(args.data_dir)
-            execution_catalog = load_trip_executions(args.data_dir)
             payload = {
-                "definitions": len(inventory.definitions),
-                "physical_items": len(inventory.items),
-                "locations": len(inventory.locations),
-                "trips": len(trip_catalog.trips),
-                "activity_templates": len(template_catalog.templates),
-                "requirement_matchers": len(matcher_catalog.matchers),
-                "packing_plans": len(plan_catalog.plans),
-                "trip_executions": len(execution_catalog.executions),
+                "definitions": len(reader.inventory.definitions),
+                "physical_items": len(reader.inventory.items),
+                "locations": len(reader.inventory.locations),
+                "trips": len(reader.trips.trips),
+                "activity_templates": len(reader.templates.templates),
+                "requirement_matchers": len(reader.matchers.matchers),
+                "packing_plans": len(reader.plans.plans),
+                "trip_executions": len(reader.executions.executions),
             }
             if args.json:
                 print(json.dumps(payload, indent=2, sort_keys=True))
@@ -966,9 +962,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.command == "locations":
             if args.json:
-                print(json.dumps([_location_dict(location) for location in inventory.locations], indent=2, sort_keys=True))
+                print(json.dumps([_location_dict(location) for location in reader.inventory.locations], indent=2, sort_keys=True))
             else:
-                for location in inventory.locations:
+                for location in reader.inventory.locations:
                     geography = ", ".join(part for part in (location.city, location.region, location.country) if part)
                     suffix = " — {}".format(geography) if geography else ""
                     print("{}  {} ({}){}".format(location.id, location.name, location.kind, suffix))
@@ -996,7 +992,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "definitions":
-            definitions = inventory.find_definitions(
+            definitions = reader.inventory.find_definitions(
                 name=args.name,
                 item_type=args.item_type,
                 tags=args.tags or (),
@@ -1012,24 +1008,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command in ("list", "find", "search", "instances", "away", "contents"):
             if args.command == "list":
                 if args.location:
-                    items = inventory.list_at_location(args.location)
+                    items = reader.inventory.list_at_location(args.location)
                 elif args.preferred_location:
-                    items = inventory.list_by_preferred_location(args.preferred_location)
+                    items = reader.inventory.list_by_preferred_location(args.preferred_location)
                 else:
-                    items = inventory.items
+                    items = reader.inventory.items
             elif args.command == "find":
-                items = inventory.find(_query_from_args(args))
+                items = reader.inventory.find(_query_from_args(args))
             elif args.command == "search":
-                items = inventory.search(args.query)
+                items = reader.inventory.search(args.query)
                 if args.location:
-                    location_id = inventory.resolve_location(args.location).id
+                    location_id = reader.inventory.resolve_location(args.location).id
                     items = tuple(item for item in items if item.current_location == location_id)
             elif args.command == "instances":
-                items = inventory.instances_for(args.group)
+                items = reader.inventory.instances_for(args.group)
             elif args.command == "away":
-                items = inventory.items_away_from_preferred_location()
+                items = reader.inventory.items_away_from_preferred_location()
             else:
-                items = inventory.container_contents(args.location)
+                items = reader.inventory.container_contents(args.location)
             if args.json:
                 print(json.dumps([_item_dict(item) for item in items], indent=2, sort_keys=True))
             else:
@@ -1037,7 +1033,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "count":
-            count = inventory.count(inventory.find(_query_from_args(args)))
+            count = reader.inventory.count(reader.inventory.find(_query_from_args(args)))
             if args.json:
                 print(json.dumps(_count_dict(count), indent=2, sort_keys=True))
             else:
@@ -1045,7 +1041,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "summary":
-            summary = inventory.summarize_location(args.location)
+            summary = reader.inventory.summarize_location(args.location)
             if args.json:
                 print(json.dumps(_summary_dict(summary), indent=2, sort_keys=True))
             else:
@@ -1053,7 +1049,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "history":
-            item = inventory.resolve_item(args.item_id)
+            item = reader.inventory.resolve_item(args.item_id)
             if args.json:
                 print(json.dumps([_movement_dict(movement) for movement in item.movements], indent=2, sort_keys=True))
             elif not item.movements:
@@ -1065,7 +1061,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "compare":
-            comparison = inventory.compare_homes(args.left, args.right)
+            comparison = reader.inventory.compare_homes(args.left, args.right)
             if args.json:
                 payload = {
                     "left": _summary_dict(comparison.left),
@@ -1561,7 +1557,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "duplicates":
-            candidates = inventory.find_duplicates(location=args.location, threshold=args.threshold)
+            candidates = reader.inventory.find_duplicates(location=args.location, threshold=args.threshold)
             if args.json:
                 payload = [
                     {

@@ -60,6 +60,8 @@ import {
   X,
 } from 'lucide-react'
 import { api } from './api'
+import { packingView, type PackingRowStatus } from './packing'
+import { QuantityPacking } from './QuantityPacking'
 import type {
   CategoryGroup,
   InventoryCreatePayload,
@@ -70,6 +72,7 @@ import type {
   Mode,
   MovementPlan,
   Overview,
+  PackingMode,
   PackingPlan,
   PackingPlanEntry,
   PackingSection,
@@ -449,8 +452,7 @@ function WardrobeView({ detail, category, onCategory, query }: {
   )
 }
 
-function ContainerVisual({ detail }: { detail?: LocationDetail }) {
-  const itemCount = detail?.categories.flatMap(group => group.items).length || 0
+function ContainerVisual({ itemCount }: { itemCount: number }) {
   return (
     <div className={`container-visual ${itemCount ? 'has-contents' : ''}`}>
       <img src="/assets/travel-editorial.png" alt={itemCount ? 'Packed travel container' : 'Travel container ready to pack'} />
@@ -492,105 +494,71 @@ type PendingPackingEdit =
 
 type PendingTripTransfer = { items: InventoryItem[] }
 
-const ACTIVE_EXECUTION_STATUSES = new Set(['preparing', 'in_progress', 'reconciling'])
-
-function activeTripExecution(detail: TripDetailResponse) {
-  return [...detail.executions]
-    .reverse()
-    .find(value => ACTIVE_EXECUTION_STATUSES.has(value.status))
-}
-
-function visiblePackingPlan(detail: TripDetailResponse): PackingPlan | undefined {
-  const latestDraft = [...detail.plans].reverse().find(value => value.status === 'draft')
-  if (latestDraft) return latestDraft
-  const activeExecution = activeTripExecution(detail)
-  if (activeExecution) {
-    const executionPlan = detail.plans.find(value => value.id === activeExecution.packing_plan)
-    if (executionPlan) return executionPlan
-  }
-  return detail.plans.at(-1)
-}
-
-type PackingRowStatus = 'proposed' | 'unpacked' | 'swapped' | 'packed' | 'removed'
 const PACKING_ROW_ORDER: Record<PackingRowStatus, number> = { proposed: 0, unpacked: 1, swapped: 2, packed: 3, removed: 4 }
 
-function PackingListSurface({ detail, availableContainers, locationNames, query, busy, view = 'pack', onAction, onAddItem, onChangeContainer, onUnpack }: {
+function selectable(status: PackingRowStatus) {
+  return status === 'proposed' || status === 'unpacked'
+}
+
+function PackingListSurface({ detail, packing, availableContainers, locationNames, query, busy, onAction, onAddItem, onChangeContainer, onUnpack }: {
   detail: TripDetailResponse
   availableContainers: LocationSummary[]
   locationNames: Record<string, string>
   query: string
   busy: boolean
-  view?: 'pack' | 'unpack'
+  packing: ReturnType<typeof packingView>
   onAction: (pending: PendingPackingAction) => void
   onAddItem: (plan: PackingPlan, section: 'pack' | 'wear_in_transit') => void
   onChangeContainer: (pending: Extract<PendingPackingEdit, { mode: 'container' }>) => void
   onUnpack: (pending: Extract<PendingPackingEdit, { mode: 'unpack' }>) => void
 }) {
-  const plan = visiblePackingPlan(detail)
+  const { plan, execution, itemMap, packRows, statusFor, returnSources, replacements } = packing
   const [section, setSection] = useState<PackingSection>('pack')
   const [categoryFilter, setCategoryFilter] = useState('all')
-  const [selectedDecisions, setSelectedDecisions] = useState<Set<string>>(new Set())
-  const execution = activeTripExecution(detail) || (plan ? detail.executions.find(value => value.packing_plan === plan.id) : undefined)
-  const planOwnsExecution = execution?.packing_plan === plan?.id
-  useEffect(() => { setSection('pack'); setCategoryFilter('all'); setSelectedDecisions(new Set()) }, [plan?.id, view])
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   useEffect(() => { setCategoryFilter('all') }, [section])
   useEffect(() => {
-    setSelectedDecisions(current => new Set(
-      [...current].filter(decision => {
-        const [decisionSection, rawIndex] = decision.split(':') as [PackingSection, string]
-        const entry = plan?.sections[decisionSection]?.[Number(rawIndex) - 1]
-        return !execution?.actions.some(action => (
-          action.states.at(-1)?.status === 'applied'
-          && (action.decision === decision || (entry?.item && action.item === entry.item && action.kind === 'packed'))
-        ))
-      })
-    ))
-  }, [execution?.actions.length, plan?.id])
+    // Editing a draft may change row numbers. Never transfer a selection to a different item.
+    const available = new Set(packRows.filter(row => selectable(row.status)).map(row => row.entry.item))
+    setSelectedIds(current => current.size ? new Set([...current].filter(id => available.has(id))) : current)
+  }, [packRows])
   if (!plan) return <div className="empty-state pack-empty"><ListChecks size={42} /><h2>No packing plan yet</h2><p>Create a proposed packing plan for this trip and it will appear here.</p></div>
-  const itemMap = new Map(detail.items.map(item => [item.id, item]))
-  const entries = plan.sections[section] || []
-  const luggageIds = new Set(detail.containers.map(container => container.id))
-  const appliedPackedItems = new Set(execution?.actions.filter(action => action.item && action.kind === 'packed' && action.states.at(-1)?.status === 'applied' && luggageIds.has(itemMap.get(action.item)?.currentLocation || '')).map(action => action.item) || [])
-  const categoryOptions = Array.from(new Set(entries.map(entry => entry.item ? itemMap.get(entry.item)?.type : null).filter((value): value is string => Boolean(value)))).sort()
-  const needle = query.toLowerCase().trim()
-  const decisionFor = (index: number) => `${section}:${index + 1}`
-  const statusFor = (entry: PackingPlanEntry, index: number): PackingRowStatus => {
-    const item = entry.item ? itemMap.get(entry.item) : null
-    const decision = decisionFor(index)
-    const itemOutcome = entry.item ? execution?.actions.find(action => action.item === entry.item && action.kind === 'packed' && action.states.at(-1)?.status === 'applied') : undefined
-    const outcome = itemOutcome || (planOwnsExecution ? execution?.actions.find(action => action.decision === decision && action.states.at(-1)?.status === 'applied') : undefined)
-    const replacement = planOwnsExecution ? execution?.actions.find(action => action.description === `Replacement for ${decision}` && action.kind === 'packed' && action.states.at(-1)?.status === 'applied') : undefined
-    const wasPacked = outcome?.kind === 'packed'
-    const isCurrentlyPacked = Boolean(wasPacked && item && luggageIds.has(item.currentLocation || ''))
-    return replacement ? 'swapped' : isCurrentlyPacked ? 'packed' : wasPacked ? 'unpacked' : outcome?.kind === 'rejected' ? 'removed' : 'proposed'
+  const rows = section === 'pack' ? packRows : plan.sections[section].map((entry, index) => ({
+    entry, index, status: statusFor(entry, `${section}:${index + 1}`),
+  }))
+  const counts = new Map<string, number>()
+  for (const { entry } of rows) {
+    const type = entry.item && itemMap.get(entry.item)?.type
+    if (type) counts.set(type, (counts.get(type) ?? 0) + 1)
   }
-  const visibleEntries = entries.map((entry, index) => ({ entry, index, status: statusFor(entry, index) })).filter(({ entry }) => {
+  const categoryOptions = [...counts.keys()].sort()
+  const needle = query.toLowerCase().trim()
+  const visibleEntries = rows.filter(({ entry }) => {
     const item = entry.item ? itemMap.get(entry.item) : null
-    if (view === 'unpack' && (!item || !appliedPackedItems.has(item.id))) return false
     const categoryMatches = categoryFilter === 'all' || item?.type === categoryFilter
     const searchMatches = !needle || `${item?.name || ''} ${item?.type || ''} ${entry.requirement || ''} ${entry.reason} ${entry.container || ''}`.toLowerCase().includes(needle)
     return categoryMatches && searchMatches
   }).sort((left, right) => PACKING_ROW_ORDER[left.status] - PACKING_ROW_ORDER[right.status] || left.index - right.index)
-  const packEntries = plan.sections.pack
-  const visibleSelectable = section === 'pack' ? visibleEntries.filter(({ entry }) => !entry.item || !appliedPackedItems.has(entry.item)) : []
-  const allVisibleSelected = visibleSelectable.length > 0 && visibleSelectable.every(({ index }) => selectedDecisions.has(`pack:${index + 1}`))
+  const visibleSelectable = section === 'pack'
+    ? visibleEntries.flatMap(({ entry, status }) => entry.item && selectable(status) ? [entry.item] : [])
+    : []
+  const allVisibleSelected = visibleSelectable.length > 0 && visibleSelectable.every(id => selectedIds.has(id))
 
-  const toggleVisible = () => {
-    setSelectedDecisions(current => {
+  const selectItems = (ids: string[], selected: boolean) => {
+    setSelectedIds(current => {
       const next = new Set(current)
-      visibleSelectable.forEach(({ index }) => {
-        const decision = `pack:${index + 1}`
-        if (allVisibleSelected) next.delete(decision)
-        else next.add(decision)
-      })
+      for (const id of ids) {
+        if (!selected) next.delete(id)
+        else next.add(id)
+      }
       return next
     })
   }
 
   const packSelected = () => {
-    const selections = packEntries.flatMap((entry, index) => {
+    const selections = packRows.flatMap(({ entry, index, status }) => {
       const item = entry.item ? itemMap.get(entry.item) : null
-      if (!item || appliedPackedItems.has(item.id) || !selectedDecisions.has(`pack:${index + 1}`)) return []
+      if (!item || !selectable(status) || !selectedIds.has(item.id)) return []
       return [{ action: 'pack' as const, section: 'pack' as const, entryIndex: index + 1, entry, item, plan, candidates: [], continuesExecution: Boolean(execution) }]
     })
     if (!selections.length) return
@@ -599,42 +567,89 @@ function PackingListSurface({ detail, availableContainers, locationNames, query,
 
   return (
     <section className="packing-surface">
-      {view === 'pack' && <nav className="packing-section-tabs" aria-label="Packing plan sections">
+      <nav className="packing-section-tabs" aria-label="Packing plan sections">
         {(Object.keys(PACKING_SECTION_LABELS) as PackingSection[]).map(value => (
           <button key={value} className={section === value ? 'active' : ''} onClick={() => setSection(value)}><span>{PACKING_SECTION_LABELS[value]}</span><strong>{plan.sections[value].length}</strong></button>
         ))}
-      </nav>}
+      </nav>
       {categoryOptions.length > 1 && <nav className="packing-category-filters" aria-label="Filter packing items by category">
-        <button className={categoryFilter === 'all' ? 'active' : ''} onClick={() => setCategoryFilter('all')}>All <strong>{entries.length}</strong></button>
-        {categoryOptions.map(type => <button key={type} className={categoryFilter === type ? 'active' : ''} onClick={() => setCategoryFilter(type)}>{type.replaceAll('_', ' ')} <strong>{entries.filter(entry => entry.item && itemMap.get(entry.item)?.type === type).length}</strong></button>)}
+        <button className={categoryFilter === 'all' ? 'active' : ''} onClick={() => setCategoryFilter('all')}>All <strong>{rows.length}</strong></button>
+        {categoryOptions.map(type => <button key={type} className={categoryFilter === type ? 'active' : ''} onClick={() => setCategoryFilter(type)}>{type.replaceAll('_', ' ')} <strong>{counts.get(type)}</strong></button>)}
       </nav>}
       <div className="packing-list">
-        <div className="packing-list-head"><span className="packing-list-title">{PACKING_SECTION_LABELS[section]}<span className={`plan-status ${plan.status}`}>{plan.status === 'draft' ? 'Updated selections' : 'Confirmed plan'}</span></span>{section === 'pack' ? <div className="packing-batch-controls">{view === 'pack' && <button className="add-packing-item" disabled={busy} onClick={() => onAddItem(plan, section)}><Plus size={13} /> Add to {PACKING_SECTION_LABELS[section]}</button>}<label><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisible} disabled={!visibleSelectable.length} /> Select visible</label><span>{selectedDecisions.size} selected</span><button disabled={!selectedDecisions.size || busy} onClick={packSelected}><PackageCheck size={13} /> Pack selected</button></div> : <div className="packing-batch-controls">{view === 'pack' && section === 'wear_in_transit' && <button className="add-packing-item" disabled={busy} onClick={() => onAddItem(plan, section)}><Plus size={13} /> Add to {PACKING_SECTION_LABELS[section]}</button>}<span>{visibleEntries.length} decisions</span></div>}</div>
+        <div className="packing-list-head">
+          <span className="packing-list-title">
+            {PACKING_SECTION_LABELS[section]}
+            <span className={`plan-status ${plan.status}`}>{plan.status === 'draft' ? 'Updated selections' : 'Confirmed plan'}</span>
+          </span>
+          <div className="packing-batch-controls">
+            {(section === 'pack' || section === 'wear_in_transit') && (
+              <button className="add-packing-item" disabled={busy} onClick={() => onAddItem(plan, section)}>
+                <Plus size={13} /> Add to {PACKING_SECTION_LABELS[section]}
+              </button>
+            )}
+            {section === 'pack' ? <>
+              <label><input type="checkbox" checked={allVisibleSelected} onChange={event => selectItems(visibleSelectable, event.target.checked)} disabled={!visibleSelectable.length} /> Select visible</label>
+              <span>{selectedIds.size} selected</span>
+              <button disabled={!selectedIds.size || busy} onClick={packSelected}><PackageCheck size={13} /> Pack selected</button>
+            </> : <span>{visibleEntries.length} decisions</span>}
+          </div>
+        </div>
         {visibleEntries.map(({ entry, index, status }) => {
           const item = entry.item ? itemMap.get(entry.item) : null
           const decision = `${section}:${index + 1}`
-          const replacement = planOwnsExecution ? execution?.actions.find(action => action.description === `Replacement for ${decision}` && action.kind === 'packed' && action.states.at(-1)?.status === 'applied') : undefined
-          const replacementItem = replacement?.item ? itemMap.get(replacement.item) : null
+          const replacementId = replacements.get(decision)
+          const replacementItem = replacementId ? itemMap.get(replacementId) : null
+          const returnTo = item && returnSources.get(item.id)
+          const changeBagButton = item && (
+            <button disabled={busy} onClick={() => onChangeContainer({
+              mode: 'container', plan, section, entryIndex: index + 1, entry, item,
+              containers: availableContainers, assignedContainerIds: detail.containers.map(container => container.id),
+              physicallyPacked: status === 'packed',
+            })}>
+              <Luggage size={15} /> Change bag
+            </button>
+          )
           return (
             <article className={`packing-item ${status}`} key={`${decision}:${entry.item || entry.requirement}`}>
-              {section === 'pack' && (status === 'proposed' || status === 'unpacked') && <label className="packing-item-select"><input type="checkbox" checked={selectedDecisions.has(decision)} onChange={() => setSelectedDecisions(current => { const next = new Set(current); if (next.has(decision)) next.delete(decision); else next.add(decision); return next })} aria-label={`Select ${item?.name || entry.requirement || 'packing item'}`} /></label>}
+              {section === 'pack' && item && selectable(status) && (
+                <label className="packing-item-select">
+                  <input type="checkbox" checked={selectedIds.has(item.id)} aria-label={`Select ${item.name}`}
+                    onChange={event => selectItems([item.id], event.target.checked)} />
+                </label>
+              )}
               <span className="packing-item-icon">{item ? <GarmentGlyph item={item} index={index} size={27} /> : <Sparkles size={22} />}</span>
               <div className="packing-item-copy">
                 <div><strong>{item?.name || entry.requirement?.replaceAll('_', ' ') || 'Unspecified item'}</strong><span className={`packing-state ${status}`}>{status}</span></div>
                 <small>{entry.container ? `To ${locationNames[entry.container] || entry.container}` : PACKING_SECTION_LABELS[section]}{entry.leg ? ` · ${entry.leg.replaceAll('-', ' → ')}` : ''}</small>
                 <p>{replacementItem ? `Swapped for ${replacementItem.name}. ` : ''}{entry.reason}</p>
               </div>
-              {section === 'pack' && item && (status === 'proposed' || status === 'unpacked') && <div className="packing-item-actions">
-                <button className="pack-now" disabled={busy} onClick={() => onAction({ action: 'pack', section, entryIndex: index + 1, entry, item, plan, candidates: [], continuesExecution: Boolean(execution) })}><PackageCheck size={16} /> Pack</button>
-                <button disabled={busy} onClick={() => onAction({ action: 'swap', section, entryIndex: index + 1, entry, item, plan, candidates: [] })}><ArrowLeftRight size={15} /> Swap item</button>
-                <button disabled={busy} onClick={() => onChangeContainer({ mode: 'container', plan, section, entryIndex: index + 1, entry, item, containers: availableContainers, assignedContainerIds: detail.containers.map(container => container.id), physicallyPacked: false })}><Luggage size={15} /> Change bag</button>
-                <button className="remove-item" disabled={busy} onClick={() => onAction({ action: 'remove', section, entryIndex: index + 1, entry, item, plan, candidates: [] })} aria-label={`Remove ${item.name}`}><Trash2 size={15} /></button>
-              </div>}
-              {section === 'wear_in_transit' && item && (status === 'proposed' || status === 'unpacked') && <div className="packing-item-actions">
-                <button disabled={busy} onClick={() => onAction({ action: 'swap', section, entryIndex: index + 1, entry, item, plan, candidates: [] })}><ArrowLeftRight size={15} /> Change item</button>
-                <button className="remove-item" disabled={busy} onClick={() => onAction({ action: 'remove', section, entryIndex: index + 1, entry, item, plan, candidates: [] })} aria-label={`Remove ${item.name}`}><Trash2 size={15} /></button>
-              </div>}
-              {section === 'pack' && item && status === 'packed' && <div className="packing-item-actions"><button disabled={busy} onClick={() => onChangeContainer({ mode: 'container', plan, section, entryIndex: index + 1, entry, item, containers: availableContainers, assignedContainerIds: detail.containers.map(container => container.id), physicallyPacked: true })}><Luggage size={15} /> Change bag</button><button className="unpack-item" disabled={busy} onClick={() => { const packedAction = execution?.actions.find(action => action.item === item.id && action.kind === 'packed' && action.states.at(-1)?.status === 'applied' && action.source && !luggageIds.has(action.source)); if (packedAction?.source) onUnpack({ mode: 'unpack', plan, section, entryIndex: index + 1, entry, item, containers: detail.containers, returnTo: packedAction.source }) }}><Archive size={15} /> Undo pack</button></div>}
+              {item && (section === 'pack' || section === 'wear_in_transit') && selectable(status) && (
+                <div className="packing-item-actions">
+                  {section === 'pack' && (
+                    <button className="pack-now" disabled={busy} onClick={() => onAction({ action: 'pack', section, entryIndex: index + 1, entry, item, plan, candidates: [], continuesExecution: Boolean(execution) })}>
+                      <PackageCheck size={16} /> Pack
+                    </button>
+                  )}
+                  <button disabled={busy} onClick={() => onAction({ action: 'swap', section, entryIndex: index + 1, entry, item, plan, candidates: [] })}>
+                    <ArrowLeftRight size={15} /> {section === 'pack' ? 'Swap item' : 'Change item'}
+                  </button>
+                  {section === 'pack' && changeBagButton}
+                  <button className="remove-item" disabled={busy} aria-label={`Remove ${item.name}`}
+                    onClick={() => onAction({ action: 'remove', section, entryIndex: index + 1, entry, item, plan, candidates: [] })}>
+                    <Trash2 size={15} />
+                  </button>
+                </div>
+              )}
+              {section === 'pack' && item && status === 'packed' && (
+                <div className="packing-item-actions">
+                  {changeBagButton}
+                  <button className="unpack-item" disabled={busy || !returnTo}
+                    onClick={() => returnTo && onUnpack({ mode: 'unpack', plan, section, entryIndex: index + 1, entry, item, containers: detail.containers, returnTo })}>
+                    <Archive size={15} /> Undo pack
+                  </button>
+                </div>
+              )}
               {status !== 'proposed' && <span className={`outcome-mark ${status}`}>{status === 'packed' ? <Check size={18} /> : status === 'swapped' ? <ArrowLeftRight size={18} /> : status === 'unpacked' ? <Archive size={18} /> : <X size={18} />}</span>}
             </article>
           )
@@ -889,13 +904,11 @@ function tripSearchText(trip: TripSummary, overview: Overview) {
   ].join(' ').toLowerCase()
 }
 
-function TripsView({ trips, overview, containerDetails, query, onDataChanged, onLoadContainers }: {
+function TripsView({ trips, overview, query, onDataChanged }: {
   trips: TripSummary[]
   overview: Overview
-  containerDetails: Record<string, LocationDetail>
   query: string
   onDataChanged: () => Promise<void>
-  onLoadContainers: () => Promise<void>
 }) {
   const today = localDateKey()
   const [selectedTripId, setSelectedTripId] = useState<string | null>(null)
@@ -914,8 +927,9 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
   const [pendingTransfer, setPendingTransfer] = useState<PendingTripTransfer | null>(null)
   const [actionBusy, setActionBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
-  const inventoryItems = useRef<InventoryItem[] | null>(null)
-  const inventoryRequest = useRef<Promise<InventoryItem[]> | null>(null)
+  const [purchase, setPurchase] = useState<{ tripId: string; planId: string; id: string; confirmPlan: boolean } | null>(null)
+  const [purchaseOptions, setPurchaseOptions] = useState<InventoryOptions | null>(null)
+  const packing = useMemo(() => packingView(tripDetail), [tripDetail])
   const tripListRef = useRef<HTMLDivElement>(null)
   const trip = trips.find(value => value.id === selectedTripId) || null
   const needle = query.toLowerCase().trim()
@@ -933,30 +947,12 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
   const homes = overview.locations.filter(location => location.kind === 'home')
   const visibleContainers = containers.filter(location => {
     if (!needle) return true
-    const contents = containerDetails[location.id]?.categories.flatMap(group => group.items).map(item => `${item.name} ${item.type} ${item.color || ''}`).join(' ') || ''
-    return `${location.name} ${contents}`.toLowerCase().includes(needle)
+    return location.name.toLowerCase().includes(needle) || packing.contents.some(item =>
+      item.currentLocation === location.id && `${item.name} ${item.type} ${item.color || ''}`.toLowerCase().includes(needle)
+    )
   })
   const selectedContainer = containers.find(container => container.id === selectedContainerId) || containers[0]
   const locationNames = Object.fromEntries(overview.locations.map(location => [location.id, location.name]))
-
-  const loadInventoryItems = useCallback(() => {
-    if (inventoryItems.current) return Promise.resolve(inventoryItems.current)
-    if (!inventoryRequest.current) {
-      inventoryRequest.current = api.inventory()
-        .then(response => {
-          inventoryItems.current = response.items
-          return response.items
-        })
-        .finally(() => { inventoryRequest.current = null })
-    }
-    return inventoryRequest.current
-  }, [])
-
-  useEffect(() => {
-    void loadInventoryItems().catch(() => {
-      // A visible error is shown if the user opens a chooser and retry also fails.
-    })
-  }, [loadInventoryItems])
 
   useEffect(() => {
     if (!trips.length) {
@@ -994,13 +990,14 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
     void api.trip(selectedTripId).then(nextDetail => {
       if (cancelled) return
       setTripDetail(nextDetail)
-      setSurface(nextDetail.plans.length ? 'packing' : 'containers')
-      if (!nextDetail.plans.length) void onLoadContainers()
+      const closed = ['completed', 'cancelled'].includes(nextDetail.trip.status)
+      const showPacking = nextDetail.plans.length > 0 || !closed
+      setSurface(showPacking ? 'packing' : 'containers')
     }).catch(reason => {
       if (!cancelled) setActionError(reason instanceof Error ? reason.message : 'The trip could not be loaded.')
     })
     return () => { cancelled = true }
-  }, [selectedTripId, onLoadContainers])
+  }, [selectedTripId])
 
   useEffect(() => { if (selectedContainer && !selectedContainerId) setSelectedContainerId(selectedContainer.id) }, [selectedContainer, selectedContainerId])
 
@@ -1009,12 +1006,7 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
     if (pending.action !== 'swap' || !trip) { setPendingAction(pending); return }
     setActionBusy(true)
     try {
-      const items = await loadInventoryItems()
-      const plannedIds = new Set(Object.values(pending.plan.sections).flat().map(entry => entry.item).filter(Boolean))
-      const unavailable = new Set(['missing', 'lost', 'loaned', 'repair', 'discarded'])
-      const candidates = items
-        .filter(item => !plannedIds.has(item.id) && item.type === pending.item.type && !unavailable.has(item.status || ''))
-        .sort((left, right) => Number(left.currentLocation !== pending.item.currentLocation) - Number(right.currentLocation !== pending.item.currentLocation) || left.name.localeCompare(right.name) || left.id.localeCompare(right.id))
+      const { items: candidates } = await api.swapCandidates(trip.id, pending.plan.id, pending.item.id)
       setPendingAction({ ...pending, candidates })
     } catch (reason) {
       setActionError(reason instanceof Error ? reason.message : 'Swap options could not be loaded.')
@@ -1027,7 +1019,7 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
     setActionBusy(true)
     setActionError(null)
     try {
-      const items = await loadInventoryItems()
+      const { items } = await api.inventory()
       const plannedIds = new Set(Object.values(plan.sections).flat().map(entry => entry.item).filter(Boolean))
       const unavailable = new Set(['missing', 'lost', 'loaned', 'repair', 'discarded'])
       const candidates = items.filter(item => !plannedIds.has(item.id) && !unavailable.has(item.status || ''))
@@ -1052,25 +1044,31 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
     setActionBusy(true)
     setActionError(null)
     try {
-      const nextDetail = pendingEdit.mode === 'add'
-        ? await api.addPackingItem(trip.id, {
+      let nextDetail: TripDetailResponse
+      if (pendingEdit.mode === 'add') {
+        nextDetail = await api.addPackingItem(trip.id, {
           plan_id: pendingEdit.plan.id,
           item_id: itemId || '',
           section: pendingEdit.section,
           ...(pendingEdit.section === 'pack' ? { container } : {}),
           reason,
         })
-        : pendingEdit.mode === 'unpack'
-          ? await api.unpackPackingItem(trip.id, { plan_id: pendingEdit.plan.id, section: pendingEdit.section, entry_index: pendingEdit.entryIndex })
-          : await api.changePackingContainer(trip.id, { plan_id: pendingEdit.plan.id, section: pendingEdit.section, entry_index: pendingEdit.entryIndex, container })
+      } else {
+        const selection = {
+          plan_id: pendingEdit.plan.id,
+          section: pendingEdit.section,
+          entry_index: pendingEdit.entryIndex,
+          item_id: pendingEdit.item.id,
+          source: pendingEdit.item.currentLocation,
+          destination: pendingEdit.mode === 'unpack' ? pendingEdit.returnTo : container,
+        }
+        nextDetail = pendingEdit.mode === 'unpack'
+          ? await api.unpackPackingItem(trip.id, selection)
+          : await api.changePackingContainer(trip.id, { ...selection, container })
+      }
       setTripDetail(nextDetail)
       setPendingEdit(null)
-      if (pendingEdit.mode === 'unpack' || (pendingEdit.mode === 'container' && pendingEdit.physicallyPacked)) {
-        inventoryItems.current = null
-        void loadInventoryItems().catch(() => {})
-      }
       void onDataChanged()
-      if (pendingEdit.mode === 'unpack' || (pendingEdit.mode === 'container' && pendingEdit.physicallyPacked)) await onLoadContainers()
     } catch (reasonValue) {
       setActionError(reasonValue instanceof Error ? reasonValue.message : 'The packing-list edit failed.')
     } finally {
@@ -1090,7 +1088,7 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
       })
       setTripDetail(nextDetail)
       setPendingTransfer(null)
-      await Promise.all([onDataChanged(), onLoadContainers()])
+      await onDataChanged()
     } catch (reasonValue) {
       setActionError(reasonValue instanceof Error ? reasonValue.message : 'The luggage transfer failed.')
     } finally {
@@ -1107,7 +1105,10 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
         const selections = pendingAction.batch || [pendingAction]
         const result = await api.packBatch(trip.id, {
           plan_id: pendingAction.plan.id,
-          decisions: selections.map(value => ({ section: value.section, entry_index: value.entryIndex })),
+          decisions: selections.map(value => ({
+            section: value.section, entry_index: value.entryIndex, item_id: value.item.id,
+            source: value.item.currentLocation, destination: value.entry.container,
+          })),
         })
         setTripDetail(current => {
           if (!current) return current
@@ -1131,8 +1132,6 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
         } else {
           setPendingAction(null)
         }
-        inventoryItems.current = null
-        void loadInventoryItems().catch(() => {})
         void onDataChanged()
         return
       }
@@ -1146,10 +1145,6 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
       })
       setTripDetail(nextDetail)
       setPendingAction(null)
-      if (pendingAction.action === 'swap' && pendingAction.plan.status !== 'draft' && pendingAction.section !== 'wear_in_transit') {
-        inventoryItems.current = null
-        void loadInventoryItems().catch(() => {})
-      }
       void onDataChanged()
     } catch (reason) {
       setActionError(reason instanceof Error ? reason.message : 'The packing action failed.')
@@ -1158,13 +1153,48 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
     }
   }
 
-  const plan = tripDetail ? visiblePackingPlan(tripDetail) : undefined
-  const execution = tripDetail ? activeTripExecution(tripDetail) || (plan ? tripDetail.executions.find(value => value.packing_plan === plan.id) : null) : null
-  const tripLuggage = new Set(tripDetail?.containers.map(container => container.id) || [])
-  const detailItems = new Map(tripDetail?.items.map(item => [item.id, item]) || [])
-  const luggageItemCount = [...detailItems.values()].filter(item => tripLuggage.has(item.currentLocation)).length
-  const packedItems = new Set(execution?.actions.filter(action => action.item && action.kind === 'packed' && action.states.at(-1)?.status === 'applied' && tripLuggage.has(detailItems.get(action.item)?.currentLocation || '')).map(action => action.item) || [])
-  const packedCount = plan?.sections.pack.filter(entry => entry.item && packedItems.has(entry.item)).length || 0
+  const { plan, execution, packedCount } = packing
+  const tripOpen = Boolean(trip && trip.status !== 'completed' && trip.status !== 'cancelled')
+  const quantityPlan = plan?.mode === 'quantity' ? plan : null
+  const quantityCounts = quantityPlan ? tripDetail?.quantityPackedCounts?.[quantityPlan.id] ?? {} : {}
+  const plannedQuantity = quantityPlan?.sections.pack.reduce((sum, entry) => sum + entry.quantity, 0) ?? 0
+  const packedQuantity = quantityPlan?.sections.pack.reduce((sum, _, index) => sum + (quantityCounts[`pack:${index + 1}`] ?? 0), 0) ?? 0
+
+  const updatePlanning = async (save: () => Promise<TripDetailResponse>) => {
+    setActionBusy(true)
+    setActionError(null)
+    try {
+      setTripDetail(await save())
+      void onDataChanged()
+      return true
+    } catch (reason) {
+      setActionError(reason instanceof Error ? reason.message : 'The packing plan could not be saved.')
+      return false
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const changeMode = (mode: PackingMode) => {
+    if (trip && plan?.mode !== mode) void updatePlanning(() => api.changePackingMode(trip.id, mode))
+  }
+
+  const openPurchase = () => {
+    if (!trip || !plan) return
+    setActionError(null)
+    setPurchase({ tripId: trip.id, planId: execution?.packing_plan || plan.id, id: crypto.randomUUID(), confirmPlan: !execution && plan.status === 'draft' })
+    if (!purchaseOptions) void api.inventoryOptions().then(setPurchaseOptions).catch(reason => setActionError(String(reason)))
+  }
+
+  const savePurchase = async (payload: InventoryCreatePayload) => {
+    if (!purchase) return
+    const saved = await updatePlanning(() => api.recordTripPurchase(purchase.tripId, purchase.planId, purchase.id, payload))
+    if (saved) {
+      setPurchase(null)
+    }
+  }
+
+  const luggageItemCount = packing.contents.length
   return (
     <div className="trips-layout">
       <aside className="trip-sidebar">
@@ -1200,33 +1230,51 @@ function TripsView({ trips, overview, containerDetails, query, onDataChanged, on
       </aside>
       <main className="main-panel trip-main">
         <div className="view-header">
-          <div className="view-title">{surface === 'containers' ? <Luggage size={29} strokeWidth={1.4} /> : surface === 'unpacking' ? <Archive size={29} strokeWidth={1.4} /> : <ListChecks size={29} strokeWidth={1.4} />}<div><h1>{trip?.name || 'Travel Containers'}</h1><p>{surface === 'packing' ? 'Pack · Review recommendations and confirm physical packing.' : surface === 'unpacking' ? 'Unload · Transfer physical luggage contents into your current stay.' : 'Containers · Physical luggage contents. Confirm every movement.'}</p></div></div>
-          <div className="view-stats">{surface === 'packing' ? <><div><strong>{plan?.sections.pack.length || 0}</strong><small>Proposed</small></div><div><strong>{packedCount}</strong><small>Packed</small></div><StatRing value={plan?.sections.pack.length ? Math.round(packedCount / plan.sections.pack.length * 100) : 0} label="Done" /></> : surface === 'unpacking' ? <><div><strong>{containers.filter(value => value.itemCount > 0).length}</strong><small>Loaded bags</small></div><div><strong>{luggageItemCount}</strong><small>Items to unload</small></div></> : <><div><strong>{containers.length}</strong><small>Containers</small></div><div><strong>{containers.reduce((sum, value) => sum + value.itemCount, 0)}</strong><small>Items</small></div><div className="capacity-stat"><strong>—</strong><small>Capacity not set</small></div></>}</div>
+          <div className="view-title">{surface === 'containers' ? <Luggage size={29} strokeWidth={1.4} /> : surface === 'unpacking' ? <Archive size={29} strokeWidth={1.4} /> : <ListChecks size={29} strokeWidth={1.4} />}<div><h1>{trip?.name || 'Travel Containers'}</h1><p>{surface === 'packing' ? quantityPlan ? 'Plan what to bring by category.' : 'Review recommendations and confirm physical packing.' : surface === 'unpacking' ? 'Unload · Transfer physical luggage contents into your current stay.' : 'Containers · Physical luggage contents. Confirm every movement.'}</p></div></div>
+          <div className="view-stats">{surface === 'packing' ? quantityPlan ? <div><strong>{packedQuantity} / {plannedQuantity}</strong><small>Packed</small></div> : <><div><strong>{plan?.sections.pack.length || 0}</strong><small>Proposed</small></div><div><strong>{packedCount}</strong><small>Packed</small></div><StatRing value={plan?.sections.pack.length ? Math.round(packedCount / plan.sections.pack.length * 100) : 0} label="Done" /></> : surface === 'unpacking' ? <><div><strong>{containers.filter(value => value.itemCount > 0).length}</strong><small>Loaded bags</small></div><div><strong>{luggageItemCount}</strong><small>Items to unload</small></div></> : <><div><strong>{containers.length}</strong><small>Containers</small></div><div><strong>{containers.reduce((sum, value) => sum + value.itemCount, 0)}</strong><small>Items</small></div><div className="capacity-stat"><strong>—</strong><small>Capacity not set</small></div></>}</div>
         </div>
-        {surface === 'packing' ? tripDetail ? <PackingListSurface detail={tripDetail} availableContainers={availableContainers} locationNames={locationNames} query={query} busy={actionBusy} onAction={pending => void prepareAction(pending)} onAddItem={(planValue, sectionValue) => void prepareAddItem(planValue, sectionValue)} onChangeContainer={setPendingEdit} onUnpack={setPendingEdit} /> : <div className="panel-loading"><LoaderCircle className="spin" /></div> : surface === 'unpacking' ? tripDetail ? <TripTransferSurface detail={tripDetail} locationNames={locationNames} query={query} busy={actionBusy} onTransfer={items => { setActionError(null); setPendingTransfer({ items }) }} /> : <div className="panel-loading"><LoaderCircle className="spin" /></div> : (
+        {tripDetail && (surface === 'packing' || (tripOpen && plan)) && <div className="trip-plan-toolbar">
+          {surface === 'packing' && <div role="group" aria-label="Packing mode">
+            <button type="button" aria-pressed={plan?.mode === 'precise'} disabled={!tripOpen || actionBusy} onClick={() => changeMode('precise')}>Exact items</button>
+            <button type="button" aria-pressed={plan?.mode === 'quantity'} disabled={!tripOpen || actionBusy} onClick={() => changeMode('quantity')}>Quantities</button>
+          </div>}
+          {tripOpen && plan && <button type="button" className="trip-purchase-button" disabled={actionBusy} onClick={openPurchase}><ShoppingBag size={15} /> Record purchase</button>}
+        </div>}
+        {actionError && !pendingAction && !pendingEdit && !pendingTransfer && !purchase && <div className="dialog-error" role="alert">{actionError}</div>}
+        {surface === 'packing' ? tripDetail ? quantityPlan ? (
+          <QuantityPacking key={tripDetail.trip.id} plan={quantityPlan} labels={PACKING_SECTION_LABELS} containers={tripDetail.containers} query={query} busy={actionBusy} editable={tripOpen}
+            packedCounts={quantityCounts} error={actionError} onClearError={() => setActionError(null)}
+            onSave={(section, entries) => updatePlanning(() => api.saveQuantitySection(tripDetail.trip.id, quantityPlan.id, section, entries, quantityPlan.sections[section]))}
+            onRecord={edit => updatePlanning(() => api.recordPackedQuantity(tripDetail.trip.id, {
+              plan_id: quantityPlan.id, section: edit.section, entry_index: edit.index + 1, expected_entry: edit.entry,
+              quantity: edit.quantity, expected_quantity: edit.previous, confirm_plan: quantityPlan.status === 'draft',
+            }))} />
+        ) : <PackingListSurface key={plan?.id} packing={packing} detail={tripDetail} availableContainers={availableContainers} locationNames={locationNames} query={query} busy={actionBusy} onAction={pending => void prepareAction(pending)} onAddItem={(planValue, sectionValue) => void prepareAddItem(planValue, sectionValue)} onChangeContainer={setPendingEdit} onUnpack={setPendingEdit} /> : <div className="panel-loading"><LoaderCircle className="spin" /></div> : surface === 'unpacking' ? tripDetail ? <TripTransferSurface detail={tripDetail} locationNames={locationNames} query={query} busy={actionBusy} onTransfer={items => { setActionError(null); setPendingTransfer({ items }) }} /> : <div className="panel-loading"><LoaderCircle className="spin" /></div> : (
           <div className="container-stage">
             <div className="container-grid">
               {visibleContainers.map(container => (
                 <button key={container.id} className={selectedContainer?.id === container.id ? 'container-card active' : 'container-card'} onClick={() => setSelectedContainerId(container.id)}>
                   <div className="container-card-title"><div><strong>{container.name}</strong><small>{container.itemCount} physical items</small><small className="container-card-capacity">{containerCapacityLabel(container)}</small></div>{selectedContainer?.id === container.id && <span className="selected-check"><Check size={14} /></span>}</div>
-                  <ContainerVisual detail={containerDetails[container.id]} />
+                  <ContainerVisual itemCount={container.itemCount} />
                   <div className={container.itemCount ? 'container-status active' : 'container-status'}><Check size={15} /> {container.itemCount ? 'Contains items' : 'Empty'}</div>
                 </button>
               ))}
               {!visibleContainers.length && query && <div className="empty-state search-empty"><Search size={38} /><h2>No container matches</h2><p>Try a location, container, or packed item name.</p></div>}
             </div>
-            {selectedContainer && <ContainerInspector container={selectedContainer} detail={containerDetails[selectedContainer.id]} />}
+            {selectedContainer && <ContainerInspector container={selectedContainer} categories={overview.categories} />}
           </div>
         )}
         <div className="trip-actions">
-          <button className={surface === 'packing' ? 'active' : ''} onClick={() => setSurface('packing')}><PackageCheck /><span><strong>Pack list</strong><small>Review items one by one</small></span></button>
+          <button className={surface === 'packing' ? 'active' : ''} onClick={() => setSurface('packing')}><PackageCheck /><span><strong>Pack list</strong><small>{quantityPlan ? 'Review quantities' : 'Review packing plan'}</small></span></button>
           <button className={surface === 'unpacking' ? 'active' : ''} onClick={() => setSurface('unpacking')}><Archive /><span><strong>Unload bags</strong><small>Transfer into current stay</small></span></button>
-          <button className={surface === 'containers' ? 'active' : ''} onClick={() => { setSurface('containers'); void onLoadContainers() }}><Archive /><span><strong>View contents</strong><small>Inspect packed items</small></span></button>
+          <button className={surface === 'containers' ? 'active' : ''} onClick={() => setSurface('containers')}><Archive /><span><strong>View contents</strong><small>Inspect packed items</small></span></button>
         </div>
       </main>
       <PackingActionDialog pending={pendingAction} busy={actionBusy} error={actionError} locationNames={locationNames} onClose={() => { setPendingAction(null); setActionError(null) }} onConfirm={(replacementId, notes) => void confirmAction(replacementId, notes)} />
       <PackingEditDialog pending={pendingEdit} busy={actionBusy} error={actionError} onClose={() => { setPendingEdit(null); setActionError(null) }} onConfirm={(itemId, container, reason) => void confirmEdit(itemId, container, reason)} />
       <TripTransferDialog pending={pendingTransfer} homes={homes} locationNames={locationNames} busy={actionBusy} error={actionError} onClose={() => { setPendingTransfer(null); setActionError(null) }} onConfirm={(destination, reason) => void confirmTransfer(destination, reason)} />
+      {purchase && <AddInventoryItemDialog options={purchaseOptions} locations={[...containers, ...homes]} defaultLocationId={containers[0]?.id || homes[0]?.id || ''} preferredLocationId={trip?.legs[0]?.origin}
+        purchase={purchase} busy={actionBusy} error={actionError} onClose={() => { setPurchase(null); setActionError(null) }} onConfirm={payload => void savePurchase(payload)} />}
     </div>
   )
 }
@@ -1339,33 +1387,38 @@ function TripTimeline({ trip, today }: { trip: TripSummary; today: string }) {
   )
 }
 
-function ContainerInspector({ container, detail }: { container: LocationSummary; detail?: LocationDetail }) {
+function ContainerInspector({ container, categories }: { container: LocationSummary; categories: Overview['categories'] }) {
+  const groups = categories.filter(group => container.categoryCounts[group.id])
   const capacity = container.capacity
   const fill = Math.min(100, Math.max(0, capacity?.spaceUtilizationPercent || 0))
   return (
     <aside className="container-inspector">
       <div className="inspector-title"><Luggage size={21} /><div><h2>{container.name}</h2><p>Physical container location</p></div><Star size={17} /></div>
       <section><h3>Rough capacity</h3><div className="inspector-stat"><strong>{capacity ? `${capacity.estimatedUsedSpaceLiters} L` : '—'}</strong><span>{capacity?.capacityLiters ? `of ${capacity.capacityLiters} L estimated` : 'capacity not configured'}</span></div><div className="simple-meter"><span style={{ width: `${fill}%` }} /></div>{capacity && <><div className="breakdown-row"><span>Space remaining</span><strong>{capacity.remainingSpaceLiters} L</strong></div><div className="breakdown-row"><span>Estimated load</span><strong>{capacity.estimatedLoadKg} / {capacity.maxLoadKg} kg</strong></div></>}<small>Uses compressed-volume and weight defaults by item type; non-inventory contents and the bag itself are excluded.</small></section>
-      <section><h3>Contents breakdown</h3>{detail?.categories.length ? detail.categories.map(group => <div className="breakdown-row" key={group.id}><span><Shirt size={15} /> {group.name}</span><strong>{group.count}</strong></div>) : <p className="muted">No physical items in this container.</p>}</section>
+      <section><h3>Contents breakdown</h3>{groups.length ? groups.map(group => <div className="breakdown-row" key={group.id}><span><Shirt size={15} /> {group.name}</span><strong>{container.categoryCounts[group.id]}</strong></div>) : <p className="muted">No physical items in this container.</p>}</section>
       <section><h3>Status</h3><div className={container.itemCount ? 'truth-status active' : 'truth-status'}><Check size={16} /> {container.itemCount ? 'Items physically present' : 'Empty location'}</div><small>Recommendations and accepted plans do not affect this count.</small></section>
     </aside>
   )
 }
 
-function AddInventoryItemDialog({ options, locations, defaultLocationId, busy, error, onClose, onConfirm }: {
+function AddInventoryItemDialog({ options, locations, defaultLocationId, preferredLocationId, purchase, busy, error, onClose, onConfirm }: {
   options: InventoryOptions | null
   locations: LocationSummary[]
   defaultLocationId: string
+  preferredLocationId?: string
+  purchase?: { confirmPlan: boolean }
   busy: boolean
   error: string | null
   onClose: () => void
   onConfirm: (payload: InventoryCreatePayload) => void
 }) {
   const defaultCurrent = locations.some(location => location.id === defaultLocationId) ? defaultLocationId : locations[0]?.id || ''
-  const defaultPreferred = locations.find(location => location.id === defaultCurrent && location.kind === 'home')?.id
+  const defaultPreferred = locations.find(location => location.id === preferredLocationId && location.kind === 'home')?.id
+    || locations.find(location => location.id === defaultCurrent && location.kind === 'home')?.id
     || locations.find(location => location.kind === 'home')?.id
     || defaultCurrent
   const [name, setName] = useState('')
+  const [quantity, setQuantity] = useState(1)
   const [itemType, setItemType] = useState('t_shirt')
   const [color, setColor] = useState('')
   const [currentLocation, setCurrentLocation] = useState(defaultCurrent)
@@ -1380,6 +1433,7 @@ function AddInventoryItemDialog({ options, locations, defaultLocationId, busy, e
     if (color.trim()) attributes.color = color.trim()
     onConfirm({
       name: name.trim(),
+      quantity,
       type: itemType,
       current_location: currentLocation,
       preferred_location: preferredLocation,
@@ -1393,11 +1447,11 @@ function AddInventoryItemDialog({ options, locations, defaultLocationId, busy, e
     <div className="modal-backdrop" role="presentation">
       <motion.form className="move-dialog add-inventory-dialog" role="dialog" aria-modal="true" aria-labelledby="add-item-dialog-title" onSubmit={submit} initial={{ opacity: 0, scale: .97 }} animate={{ opacity: 1, scale: 1 }}>
         <div className="dialog-icon"><Plus /></div>
-        <div><small>Add physical inventory</small><h2 id="add-item-dialog-title">Add an item</h2></div>
-        <p>Record one possession where it physically is now and where it normally belongs.</p>
+        <div><small>{purchase ? 'Trip execution' : 'Physical inventory'}</small><h2 id="add-item-dialog-title">{purchase ? 'Record purchase' : 'Add inventory'}</h2></div>
         <div className="inventory-form-grid">
           <label className="dialog-field field-wide">Item name<input autoFocus value={name} onChange={event => setName(event.target.value)} placeholder="e.g. Benfica White Jersey" /></label>
           <label className="dialog-field">Type<select value={itemType} onChange={event => setItemType(event.target.value)} disabled={!options}><option value="">Choose a type</option>{options?.itemTypes.map(value => <option key={value} value={value}>{value.replaceAll('_', ' ')}</option>)}</select></label>
+          <label className="dialog-field">Quantity<input required type="number" min={1} max={100} step={1} value={Number.isNaN(quantity) ? '' : quantity} onChange={event => setQuantity(event.target.valueAsNumber)} /></label>
           <label className="dialog-field">Color <span className="optional-label">optional</span><input value={color} onChange={event => setColor(event.target.value)} placeholder="e.g. white" /></label>
           <label className="dialog-field">Current location<select value={currentLocation} onChange={event => setCurrentLocation(event.target.value)}>{locations.map(location => <option key={location.id} value={location.id}>{location.name}</option>)}</select></label>
           <label className="dialog-field">Preferred location<select value={preferredLocation} onChange={event => setPreferredLocation(event.target.value)}>{locations.map(location => <option key={location.id} value={location.id}>{location.name}</option>)}</select></label>
@@ -1405,9 +1459,9 @@ function AddInventoryItemDialog({ options, locations, defaultLocationId, busy, e
           <label className="dialog-field field-wide">Notes <span className="optional-label">optional</span><textarea value={notes} onChange={event => setNotes(event.target.value)} placeholder="Brand, material, graphic, fit, or anything memorable" rows={2} /></label>
         </div>
         <fieldset className="use-picker"><legend>Uses <span>optional</span></legend><div>{options?.uses.map(value => <button key={value} type="button" className={uses.includes(value) ? 'active' : ''} onClick={() => toggleUse(value)}>{value.replaceAll('_', ' ')}</button>)}</div></fieldset>
-        <div className="inventory-confirmation"><Check size={16} /> This adds one physical item. It does not infer a movement, packing action, or trip outcome.</div>
+        {purchase && <div className="inventory-confirmation"><Check size={16} /> Adds the items to inventory and records each purchase on this trip.{purchase.confirmPlan && ' This also confirms the selected packing plan.'}</div>}
         {error && <div className="dialog-error">{error}</div>}
-        <div className="dialog-actions"><button type="button" onClick={onClose} disabled={busy}>Cancel</button><button type="submit" className="confirm" disabled={busy || !options || !name.trim() || !itemType || !currentLocation || !preferredLocation}>{busy ? <LoaderCircle className="spin" size={18} /> : <Plus size={18} />} Confirm add</button></div>
+        <div className="dialog-actions"><button type="button" onClick={onClose} disabled={busy}>Cancel</button><button type="submit" className="confirm" disabled={busy || !options || !name.trim() || !itemType || !currentLocation || !preferredLocation}>{busy ? <LoaderCircle className="spin" size={18} /> : <Plus size={18} />} {purchase?.confirmPlan ? 'Confirm plan and purchase' : purchase ? 'Confirm purchase' : 'Confirm add'}</button></div>
       </motion.form>
     </div>
   )
@@ -1457,7 +1511,6 @@ export default function App() {
   const [selectedLocationId, setSelectedLocationId] = useState('')
   const [detail, setDetail] = useState<LocationDetail | null>(null)
   const [category, setCategory] = useState<CategoryGroup | null>(null)
-  const [containerDetails, setContainerDetails] = useState<Record<string, LocationDetail>>({})
   const [dragging, setDragging] = useState(false)
   const [pendingPlan, setPendingPlan] = useState<MovementPlan | null>(null)
   const [pendingItem, setPendingItem] = useState<InventoryItem | null>(null)
@@ -1471,7 +1524,6 @@ export default function App() {
     try { return JSON.parse(localStorage.getItem('loadout:location-icons') || '{}') as LocationIconPreferences } catch { return {} }
   })
   const locationRequest = useRef(0)
-  const containerRequest = useRef(0)
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }), useSensor(KeyboardSensor))
 
   useEffect(() => {
@@ -1519,21 +1571,9 @@ export default function App() {
     }
   }, [])
 
-  useEffect(() => { if (selectedLocationId) void loadLocation(selectedLocationId) }, [selectedLocationId, loadLocation])
-
-  const loadContainerDetails = useCallback(async () => {
-    if (!overview) return
-    const request = ++containerRequest.current
-    const containers = overview.locations.filter(location => location.kind === 'travel_container')
-    try {
-      const entries = await Promise.all(containers.map(async location => [location.id, await api.location(location.id)] as const))
-      if (request !== containerRequest.current) return
-      setContainerDetails(Object.fromEntries(entries))
-    } catch (reason) {
-      if (request !== containerRequest.current) return
-      console.error(reason)
-    }
-  }, [overview])
+  useEffect(() => {
+    if (mode === 'wardrobe' && selectedLocationId) void loadLocation(selectedLocationId)
+  }, [mode, selectedLocationId, loadLocation])
 
   const handleDragEnd = async (event: DragEndEvent) => {
     setDragging(false)
@@ -1602,7 +1642,7 @@ export default function App() {
             <Sidebar overview={overview} selectedId={selectedLocationId} onSelect={selectLocation} dragging={dragging} iconPreferences={iconPreferences} onIconChange={changeLocationIcon} />
             {detail ? <WardrobeView detail={detail} category={category} onCategory={setCategory} query={searchQuery} /> : <div className="panel-loading"><LoaderCircle className="spin" /></div>}
           </div>
-        ) : <TripsView trips={trips} overview={overview} containerDetails={containerDetails} query={searchQuery} onDataChanged={refresh} onLoadContainers={loadContainerDetails} />}
+        ) : <TripsView trips={trips} overview={overview} query={searchQuery} onDataChanged={refresh} />}
         {addItemOpen && <AddInventoryItemDialog options={inventoryOptions} locations={overview.locations} defaultLocationId={selectedLocationId} busy={addItemBusy} error={addItemError} onClose={() => { setAddItemOpen(false); setAddItemError(null) }} onConfirm={payload => void confirmAddItem(payload)} />}
         <MoveDialog plan={pendingPlan} item={pendingItem} locationNames={locationNames} busy={moveBusy} error={moveError} onClose={() => { setPendingPlan(null); setPendingItem(null); setMoveError(null) }} onConfirm={(reason, updatePreferred) => void confirmMove(reason, updatePreferred)} />
       </div>
