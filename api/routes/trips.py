@@ -18,6 +18,7 @@ from inventory_toolkit.loader import InventoryValidationError
 from inventory_toolkit.movement import MovementError, plan_movement
 from inventory_toolkit.packing import (
     PLAN_SECTIONS,
+    UNAVAILABLE_STATUSES,
     PackingPlan,
     PackingPlanEntry,
     PackingPlanNotFoundError,
@@ -29,7 +30,13 @@ from inventory_toolkit.trips import TripNotFoundError, TripValidationError, upda
 
 from ..context import ApiContext, get_context
 from ..errors import domain_conflict
-from ..packing_service import editable_plan, execution_for_trip, replace_draft_entry, snapshot_with_plan
+from ..packing_service import (
+    check_selection,
+    editable_plan,
+    execution_for_trip,
+    replace_draft_entry,
+    snapshot_with_plan,
+)
 from ..requests import (
     PackingContainerRequest,
     PackingModeRequest,
@@ -43,7 +50,6 @@ from ..serializers import item_payload, trip_detail_payload, trip_payload
 
 
 router = APIRouter(prefix="/api/trips")
-UNAVAILABLE_ITEM_STATUSES = {"missing", "lost", "loaned", "repair", "discarded"}
 ACTIVE_EXECUTION_STATUSES = {"preparing", "in_progress", "reconciling"}
 
 
@@ -248,7 +254,7 @@ def swap_candidates(
                 item for item in snapshot.inventory.items
                 if item.id not in planned_ids
                 and item.type == original.type
-                and (item.status or "") not in UNAVAILABLE_ITEM_STATUSES
+                and (item.status or "") not in UNAVAILABLE_STATUSES
             ),
             key=lambda item: (
                 item.current_location != original.current_location,
@@ -295,7 +301,7 @@ def add_packing_plan_item(
                 "wear_in_transit items must not specify a container"
             ])
         item = snapshot.inventory.resolve_item(request.item_id)
-        if (item.status or "") in UNAVAILABLE_ITEM_STATUSES:
+        if (item.status or "") in UNAVAILABLE_STATUSES:
             raise PackingValidationError(["item is not currently available for packing"])
         if any(
             entry.item == item.id
@@ -325,6 +331,7 @@ def add_packing_plan_item(
         saved = save_packing_plan(
             updated,
             replace_existing=updated.id == plan.id,
+            expected_plan=plan,
             data_dir=context.durable_data_dir(),
         )
         return trip_detail_payload(trip.id, snapshot_with_plan(snapshot, saved))
@@ -382,14 +389,15 @@ def change_packing_plan_container(
             ),
             None,
         )
-        was_packed = execution is not None and any(
+        check_selection(request, item, container_id)
+        is_packed = item.current_location in trip.luggage and execution is not None and any(
             action.item == item.id
             and action.kind == "packed"
             and action.state == "applied"
             for action in execution.actions
         )
         data_dir = context.durable_data_dir()
-        if was_packed and item.current_location != container_id:
+        if is_packed and item.current_location != container_id:
             plan_movement(
                 [item.id],
                 item.current_location,
@@ -406,9 +414,10 @@ def change_packing_plan_container(
         save_packing_plan(
             updated,
             replace_existing=updated.id == plan.id,
+            expected_plan=plan,
             data_dir=data_dir,
         )
-        if was_packed and item.current_location != container_id:
+        if is_packed and item.current_location != container_id:
             record_execution_action(
                 execution.id,
                 "ui-container-transfer-{}".format(uuid.uuid4().hex),
@@ -468,7 +477,7 @@ def unpack_packing_item(
             raise ExecutionValidationError(["item is not currently in trip luggage"])
         original_source = next(
             (
-                action.source for action in execution.actions
+                action.source for action in reversed(execution.actions)
                 if action.item == item.id
                 and action.kind == "packed"
                 and action.state == "applied"
@@ -479,6 +488,7 @@ def unpack_packing_item(
         )
         if original_source is None:
             raise ExecutionValidationError(["packed item has no recorded pre-pack source"])
+        check_selection(request, item, original_source)
         record_execution_action(
             execution.id,
             "ui-unpack-{}".format(uuid.uuid4().hex),

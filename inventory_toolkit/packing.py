@@ -4,24 +4,20 @@ Matching deliberately returns candidates rather than final choices. Packing
 plans are recommendations stored separately from factual possession state.
 """
 
-import fcntl
-import os
 import re
-import tempfile
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-import yaml
-
-from .loader import load_inventory
+from .catalog import CatalogReader
 from .models import Movement, PhysicalItem
-from .paths import default_data_directory
-from .planning import TripReadinessReport, inspect_trip_readiness
-from .requirements import ResolvedTripRequirements, load_requirement_templates, resolve_trip_requirements
-from .trips import Trip, TripLegPlanning, TripNotFoundError, load_trip, load_trips
+from .paths import data_directory
+from .planning import TripReadinessReport, readiness_for_trip
+from .requirements import ResolvedTripRequirements, requirements_for_trip
+from .trips import Trip, TripLegPlanning, TripNotFoundError
+from .yaml_store import atomic_replace, dump_yaml, parse_yaml, read_yaml, write_lock
 
 CATEGORY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 ID_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -202,20 +198,6 @@ class PackingPlanCatalog:
             raise PackingPlanNotFoundError("unknown packing plan {!r}".format(plan_id))
 
 
-def _data_directory(data_dir: Optional[Path]) -> Path:
-    return Path(data_dir) if data_dir is not None else default_data_directory()
-
-
-def _read_yaml(path: Path) -> Any:
-    try:
-        with path.open("r", encoding="utf-8") as handle:
-            return yaml.safe_load(handle)
-    except FileNotFoundError:
-        raise PackingValidationError(["missing file: {}".format(path)])
-    except yaml.YAMLError as exc:
-        raise PackingValidationError(["{}: invalid YAML: {}".format(path.name, exc)])
-
-
 def _required(schema: Mapping[str, Any], section: str, errors: List[str]) -> Sequence[str]:
     value = schema.get(section, {}).get("required_fields") if isinstance(schema.get(section), dict) else None
     if not isinstance(value, list) or not all(isinstance(field, str) for field in value):
@@ -265,9 +247,11 @@ def _timestamp(value: Any, label: str, errors: List[str]) -> bool:
 
 
 def load_requirement_matchers(data_dir: Optional[Path] = None) -> RequirementMatcherCatalog:
-    directory = _data_directory(data_dir)
-    raw = _read_yaml(directory / "requirement_matchers.yaml")
-    schema = _read_yaml(directory / "schema.yaml")
+    return CatalogReader(data_dir).matchers
+
+
+def parse_matchers(raw: Any, reader: CatalogReader) -> RequirementMatcherCatalog:
+    schema = reader.schema
     errors: List[str] = []
     if not isinstance(schema, dict) or schema.get("version") != 8:
         errors.append("schema.yaml: version must be 8")
@@ -350,7 +334,7 @@ def load_requirement_matchers(data_dir: Optional[Path] = None) -> RequirementMat
 
     template_categories = {
         requirement.category
-        for template in load_requirement_templates(data_dir).templates
+        for template in reader.templates.templates
         for requirement in template.required + template.optional
     }
     missing_matchers = template_categories - seen
@@ -439,25 +423,18 @@ def _requirement_use_locations(trip: Trip, source_ids: Sequence[str]) -> Tuple[s
 def match_trip_requirements(
     trip_id: str, data_dir: Optional[Path] = None
 ) -> Tuple[RequirementMatch, ...]:
-    trip = load_trip(trip_id, data_dir)
-    requirements = resolve_trip_requirements(trip_id, data_dir)
-    inventory = load_inventory(data_dir)
-    matchers = load_requirement_matchers(data_dir)
-    usage_index = _prior_plan_usage_index(load_packing_plans(data_dir))
-    execution_index = _execution_usage_index(data_dir)
-    return _match_loaded_requirements(
-        trip, requirements, inventory, matchers, usage_index, execution_index
-    )
+    reader = CatalogReader(data_dir)
+    trip = reader.trips.get(trip_id)
+    return _match_loaded_requirements(trip, requirements_for_trip(trip, reader.templates), reader)
 
 
 def _match_loaded_requirements(
-    trip: Trip,
-    requirements: ResolvedTripRequirements,
-    inventory: Any,
-    matchers: RequirementMatcherCatalog,
-    usage_index: Mapping[str, Tuple[PriorPlanUsage, ...]],
-    execution_index: Mapping[str, Tuple[PriorExecutionUsage, ...]],
+    trip: Trip, requirements: ResolvedTripRequirements, reader: CatalogReader
 ) -> Tuple[RequirementMatch, ...]:
+    inventory = reader.inventory
+    matchers = reader.matchers
+    usage_index = _prior_plan_usage_index(reader.plans)
+    execution_index = _execution_usage_index(reader)
     initial_origin = trip.legs[0].origin
     inventory_location_ids = {location.id for location in inventory.locations}
     trip_destinations = {
@@ -539,19 +516,10 @@ def _weather_dict(planning: TripLegPlanning) -> Mapping[str, Any]:
 def compile_packing_context(
     trip_id: str, data_dir: Optional[Path] = None
 ) -> WholeTripPackingContext:
-    trip = load_trip(trip_id, data_dir)
-    requirements = resolve_trip_requirements(trip_id, data_dir)
-    inventory = load_inventory(data_dir)
-    matchers = load_requirement_matchers(data_dir)
-    plans = load_packing_plans(data_dir)
-    matches = _match_loaded_requirements(
-        trip,
-        requirements,
-        inventory,
-        matchers,
-        _prior_plan_usage_index(plans),
-        _execution_usage_index(data_dir),
-    )
+    reader = CatalogReader(data_dir)
+    trip = reader.trips.get(trip_id)
+    requirements = requirements_for_trip(trip, reader.templates)
+    matches = _match_loaded_requirements(trip, requirements, reader)
     planning_by_leg = {entry.leg: entry for entry in trip.planning.legs}
     attachments_by_leg: Dict[str, List[str]] = {leg.id: [] for leg in trip.legs}
     for attachment in trip.attachments:
@@ -579,7 +547,7 @@ def compile_packing_context(
         )
     luggage_contents = MappingProxyType(
         {
-            location: tuple(item.id for item in inventory.container_contents(location))
+            location: tuple(item.id for item in reader.inventory.container_contents(location))
             for location in trip.luggage
         }
     )
@@ -597,19 +565,13 @@ def compile_packing_context(
             match for match in matches if not match.optional and match.raw_shortfall > 0
         ),
         luggage_contents=luggage_contents,
-        readiness=inspect_trip_readiness(trip_id, data_dir),
+        readiness=readiness_for_trip(trip),
         context_warnings=tuple(warnings),
     )
 
 
-def _parse_plan_store(
-    raw: Any,
-    schema: Any,
-    data_dir: Path,
-    *,
-    inventory: Any = None,
-    trips: Any = None,
-) -> PackingPlanCatalog:
+def parse_plan_store(raw: Any, reader: CatalogReader) -> PackingPlanCatalog:
+    schema = reader.schema
     errors: List[str] = []
     if not isinstance(schema, dict) or schema.get("version") != 8:
         errors.append("schema.yaml: version must be 8")
@@ -624,8 +586,8 @@ def _parse_plan_store(
     if not isinstance(raw, dict) or set(raw) != {"plans"} or not isinstance(raw.get("plans"), list):
         errors.append("packing_plans.yaml: root must contain only a plans list")
         raw = {"plans": []}
-    inventory = inventory if inventory is not None else load_inventory(data_dir)
-    trips = trips if trips is not None else load_trips(data_dir)
+    inventory = reader.inventory
+    trips = reader.trips
     inventory_items = {item.id: item for item in inventory.items}
     inventory_locations = {location.id: location for location in inventory.locations}
     allowed_statuses = schema.get("packing_plans", {}).get("allowed_statuses", [])
@@ -833,12 +795,7 @@ def _parse_plan_store(
 
 
 def load_packing_plans(data_dir: Optional[Path] = None) -> PackingPlanCatalog:
-    directory = _data_directory(data_dir)
-    return _parse_plan_store(
-        _read_yaml(directory / "packing_plans.yaml"),
-        _read_yaml(directory / "schema.yaml"),
-        directory,
-    )
+    return CatalogReader(data_dir).plans
 
 
 def load_packing_plan(plan_id: str, data_dir: Optional[Path] = None) -> PackingPlan:
@@ -872,16 +829,12 @@ def _prior_plan_usage_index(
 
 
 def _execution_usage_index(
-    data_dir: Optional[Path],
+    reader: CatalogReader,
 ) -> Mapping[str, Tuple[PriorExecutionUsage, ...]]:
-    # Local import avoids a module cycle: execution validates its confirmed
-    # packing-plan reference through this module.
-    from .execution import load_trip_executions
-
     history: Dict[str, List[PriorExecutionUsage]] = {}
-    for execution in load_trip_executions(data_dir).executions:
+    for execution in reader.executions.executions:
         for action in execution.actions:
-            if action.item is None:
+            if action.item is None or action.state != "applied":
                 continue
             history.setdefault(action.item, []).append(
                 PriorExecutionUsage(
@@ -927,34 +880,6 @@ def _plan_to_raw(plan: PackingPlan) -> Dict[str, Any]:
     return raw
 
 
-def _atomic_replace(path: Path, payload: str) -> None:
-    mode = path.stat().st_mode
-    temporary_name = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", prefix=".packing-plans-", suffix=".yaml",
-            dir=str(path.parent), delete=False,
-        ) as handle:
-            temporary_name = handle.name
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary_name, mode)
-        os.replace(temporary_name, str(path))
-        temporary_name = None
-        directory_fd = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        if temporary_name is not None:
-            try:
-                os.unlink(temporary_name)
-            except FileNotFoundError:
-                pass
-
-
 def save_packing_plan(
     plan: PackingPlan,
     *,
@@ -966,18 +891,13 @@ def save_packing_plan(
 ) -> PackingPlan:
     """Validate and save a recommendation without writing possession state."""
 
-    directory = _data_directory(data_dir)
+    directory = data_directory(data_dir)
     path = directory / "packing_plans.yaml"
     lock_path = directory / ".packing-plans.lock"
-    with lock_path.open("a+", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        raw = _read_yaml(path)
-        schema = _read_yaml(directory / "schema.yaml")
-        inventory = load_inventory(directory)
-        trips = load_trips(directory)
-        catalog = _parse_plan_store(
-            raw, schema, directory, inventory=inventory, trips=trips
-        )
+    with write_lock(lock_path):
+        reader = CatalogReader(directory)
+        raw = read_yaml(path, PackingValidationError)
+        catalog = parse_plan_store(raw, reader)
         existing = {value.id for value in catalog.plans}
         if plan.id in existing and not replace_existing:
             raise PackingValidationError(
@@ -1009,20 +929,10 @@ def save_packing_plan(
                 raw_plans[index] = raw_plan
         else:
             raw_plans.append(raw_plan)
-        validated = _parse_plan_store(
-            raw, schema, directory, inventory=inventory, trips=trips
-        )
-        payload = yaml.safe_dump(
-            raw, allow_unicode=True, default_flow_style=False, sort_keys=False, width=1000
-        )
-        _parse_plan_store(
-            yaml.safe_load(payload),
-            schema,
-            directory,
-            inventory=inventory,
-            trips=trips,
-        )
-        _atomic_replace(path, payload)
+        validated = parse_plan_store(raw, reader)
+        payload = dump_yaml(raw)
+        parse_plan_store(parse_yaml(payload), reader)
+        atomic_replace(path, payload)
         return validated.get(plan.id)
 
 
@@ -1047,7 +957,7 @@ def confirm_packing_plan(
 def load_packing_plan_document(path: Path) -> PackingPlan:
     """Load one standalone plan document for the CLI; store validation happens on save."""
 
-    raw = _read_yaml(Path(path))
+    raw = read_yaml(Path(path), PackingValidationError)
     if not isinstance(raw, dict):
         raise PackingValidationError(["packing plan input must be a mapping"])
     missing = PLAN_FIELDS - set(raw)

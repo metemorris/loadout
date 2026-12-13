@@ -56,11 +56,19 @@ class PackingDecisionRequest(BaseModel):
     entry_index: int = Field(ge=1)
 
 
+class PackingSelection(PackingDecisionRequest):
+    """New clients send the physical move shown in the confirmation dialog."""
+
+    item_id: Optional[str] = None
+    source: Optional[str] = None
+    destination: Optional[str] = None
+
+
 class PackingBatchRequest(BaseModel):
     """Confirm multiple physical packing decisions in one request."""
 
     plan_id: str
-    decisions: List[PackingDecisionRequest] = Field(min_length=1)
+    decisions: List[PackingSelection] = Field(min_length=1)
     confirmed: bool = False
 
 
@@ -105,22 +113,18 @@ class QuantityPackingRequest(PackingDecisionRequest):
     confirm_plan: bool = False
 
 
-class PackingContainerRequest(BaseModel):
+class PackingContainerRequest(PackingSelection):
     """Assign a plan entry to a different trip container."""
 
     plan_id: str
-    section: str
-    entry_index: int = Field(ge=1)
     container: str
     confirmed: bool = False
 
 
-class PackingUnpackRequest(BaseModel):
+class PackingUnpackRequest(PackingSelection):
     """Return a packed item to its recorded pre-pack source."""
 
     plan_id: str
-    section: str
-    entry_index: int = Field(ge=1)
     confirmed: bool = False
 
 

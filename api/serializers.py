@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import fields, is_dataclass
 from types import MappingProxyType
 from typing import Any, Dict, Mapping, Sequence
 
 from fastapi import HTTPException
 
-from inventory_toolkit.execution import quantity_packing_counts
+from inventory_toolkit.execution import quantity_counts_by_plan
 from inventory_toolkit.models import PhysicalItem
 from inventory_toolkit.repository import CatalogSnapshot
 from inventory_toolkit.trips import TripNotFoundError
@@ -19,6 +20,8 @@ from .catalog import categories, category_for
 def plain(value: Any) -> Any:
     """Recursively convert immutable domain values to JSON-compatible values."""
 
+    if value is None or isinstance(value, (str, int, float)):
+        return value
     if isinstance(value, (MappingProxyType, Mapping)):
         return {key: plain(item) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
@@ -163,10 +166,7 @@ def trip_detail_payload(trip_id: str, snapshot: CatalogSnapshot) -> Dict[str, An
         ],
         "plans": [plain(plan) for plan in plans],
         "executions": [plain(execution) for execution in executions],
-        "quantityPackedCounts": {
-            plan.id: quantity_packing_counts(plan, plans, executions[0].actions)
-            for plan in plans if plan.mode == "quantity" and executions
-        },
+        "quantityPackedCounts": quantity_counts_by_plan(plans, executions[0].actions) if executions else {},
         "items": [
             item_payload(item) for item in inventory.items if item.id in referenced_item_ids
         ],
@@ -182,11 +182,14 @@ def category_payloads() -> list:
 def grouped_item_payloads(items: Sequence[PhysicalItem]) -> list:
     """Group serialized items using the shared presentation catalog."""
 
+    by_category = defaultdict(list)
+    for item in items:
+        payload = item_payload(item)
+        by_category[payload["category"]].append(payload)
+
     groups = []
     for category in categories():
-        category_items = [
-            item_payload(item) for item in items if category_for(item.type).id == category.id
-        ]
+        category_items = by_category.get(category.id)
         if category_items:
             groups.append({
                 **category.payload(),

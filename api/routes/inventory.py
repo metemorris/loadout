@@ -4,9 +4,9 @@ import re
 import unicodedata
 from typing import Any, Dict, Optional
 
-import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query as ApiQuery
 
+from inventory_toolkit.catalog import CatalogReader
 from inventory_toolkit.models import Query
 from inventory_toolkit.movement import (
     MovementError,
@@ -14,9 +14,8 @@ from inventory_toolkit.movement import (
     plan_movement,
     register_inventory_items,
 )
-from inventory_toolkit.paths import default_data_directory
 
-from ..context import ApiContext, get_context
+from ..context import ApiContext, configured_data_dir, get_context
 from ..requests import InventoryItemRequest, MovementRequest
 from ..serializers import (
     category_payloads,
@@ -136,10 +135,8 @@ def query_inventory(
 def inventory_options(context: ApiContext = Depends(get_context)) -> Dict[str, Any]:
     """Return schema-backed choices used by the add-item form."""
 
-    repository_dir = context.repository.data_dir if context.repository is not None else None
-    schema_path = (repository_dir or default_data_directory()) / "schema.yaml"
-    with schema_path.open("r", encoding="utf-8") as handle:
-        schema = yaml.safe_load(handle)
+    directory = context.repository.data_dir if context.repository is not None else configured_data_dir()
+    schema = CatalogReader(directory).schema
     definitions = schema.get("definitions", {}) if isinstance(schema, dict) else {}
     return {
         "itemTypes": definitions.get("allowed_types", []),

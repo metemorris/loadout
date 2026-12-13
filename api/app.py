@@ -12,6 +12,7 @@ from inventory_toolkit.execution import ExecutionValidationError
 from inventory_toolkit.loader import InventoryValidationError
 from inventory_toolkit.packing import PackingValidationError
 from inventory_toolkit.repository import CatalogRepository
+from inventory_toolkit.requirements import RequirementValidationError
 from inventory_toolkit.trips import TripValidationError
 
 from .context import ApiContext
@@ -21,6 +22,7 @@ from .routes import inventory_router, packing_router, trip_router
 VALIDATION_ERRORS = (
     InventoryValidationError,
     TripValidationError,
+    RequirementValidationError,
     PackingValidationError,
     ExecutionValidationError,
 )

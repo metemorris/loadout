@@ -4,26 +4,21 @@ Trips are intentionally independent from possession movement state. Updating a
 trip or its status writes only ``trips.yaml``.
 """
 
-import fcntl
-import os
 import re
-import tempfile
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-import yaml
-
-from .loader import load_inventory
-from .paths import default_data_directory
+from .catalog import CatalogReader
+from .paths import data_directory
 from .requirements import (
     RequirementOverrides,
     RequirementTemplateNotFoundError,
-    load_requirement_templates,
     parse_requirement_overrides,
 )
+from .yaml_store import atomic_replace, dump_yaml, parse_yaml, read_yaml, write_lock
 
 ID_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 TRIP_FIELDS = {
@@ -173,20 +168,6 @@ class TripCatalog:
             raise TripNotFoundError("unknown trip {!r}".format(trip_id))
 
 
-def _data_directory(data_dir: Optional[Path]) -> Path:
-    return Path(data_dir) if data_dir is not None else default_data_directory()
-
-
-def _read_yaml(path: Path) -> Any:
-    try:
-        with path.open("r", encoding="utf-8") as handle:
-            return yaml.safe_load(handle)
-    except FileNotFoundError:
-        raise TripValidationError(["missing file: {}".format(path)])
-    except yaml.YAMLError as exc:
-        raise TripValidationError(["{}: invalid YAML: {}".format(path.name, exc)])
-
-
 def _required(schema: Mapping[str, Any], section: str, errors: List[str]) -> Sequence[str]:
     value = schema.get(section, {}).get("required_fields") if isinstance(schema.get(section), dict) else None
     if not isinstance(value, list) or not all(isinstance(field, str) for field in value):
@@ -279,7 +260,8 @@ def _coerce_query_date(value: Optional[Union[str, date]]) -> date:
     raise ValueError("query date must use YYYY-MM-DD")
 
 
-def _parse_trips(raw: Any, schema: Any, data_dir: Path) -> TripCatalog:
+def parse_trips(raw: Any, reader: CatalogReader) -> TripCatalog:
+    schema = reader.schema
     errors: List[str] = []
     if not isinstance(schema, dict):
         raise TripValidationError(["schema.yaml: root must be a mapping"])
@@ -318,8 +300,8 @@ def _parse_trips(raw: Any, schema: Any, data_dir: Path) -> TripCatalog:
         errors.append("trips.yaml: trips must be a list")
         raw_trips = []
 
-    inventory = load_inventory(data_dir)
-    templates = load_requirement_templates(data_dir)
+    inventory = reader.inventory
+    templates = reader.templates
     inventory_locations = {location.id: location for location in inventory.locations}
     allowed_statuses = schema.get("trips", {}).get("allowed_statuses", [])
     allowed_attachment_kinds = schema.get("trip_attachments", {}).get("allowed_kinds", [])
@@ -740,12 +722,7 @@ def _parse_trips(raw: Any, schema: Any, data_dir: Path) -> TripCatalog:
 
 
 def load_trips(data_dir: Optional[Path] = None) -> TripCatalog:
-    directory = _data_directory(data_dir)
-    return _parse_trips(
-        _read_yaml(directory / "trips.yaml"),
-        _read_yaml(directory / "schema.yaml"),
-        directory,
-    )
+    return CatalogReader(data_dir).trips
 
 
 def load_trip(trip_id: str, data_dir: Optional[Path] = None) -> Trip:
@@ -828,56 +805,24 @@ def _requirement_to_raw(requirement: Any) -> Any:
     return {"category": requirement.category, "count": requirement.count}
 
 
-def _atomic_replace(path: Path, payload: str) -> None:
-    mode = path.stat().st_mode
-    temporary_name = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", prefix=".trips-", suffix=".yaml",
-            dir=str(path.parent), delete=False,
-        ) as handle:
-            temporary_name = handle.name
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary_name, mode)
-        os.replace(temporary_name, str(path))
-        temporary_name = None
-        directory_fd = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        if temporary_name is not None:
-            try:
-                os.unlink(temporary_name)
-            except FileNotFoundError:
-                pass
-
-
 def _mutate_trips(
     data_dir: Optional[Path],
     mutation: Callable[[List[Dict[str, Any]], TripCatalog], None],
 ) -> TripCatalog:
-    directory = _data_directory(data_dir)
+    directory = data_directory(data_dir)
     path = directory / "trips.yaml"
     lock_path = directory / ".trips.lock"
-    with lock_path.open("a+", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        raw = _read_yaml(path)
+    with write_lock(lock_path):
+        reader = CatalogReader(directory)
+        raw = read_yaml(path, TripValidationError)
         if not isinstance(raw, dict) or not isinstance(raw.get("trips"), list):
             raise TripValidationError(["trips.yaml must contain a trips list"])
-        schema = _read_yaml(directory / "schema.yaml")
-        current_catalog = _parse_trips(raw, schema, directory)
+        current_catalog = parse_trips(raw, reader)
         mutation(raw["trips"], current_catalog)
-        catalog = _parse_trips(raw, schema, directory)
-        payload = yaml.safe_dump(
-            raw, allow_unicode=True, default_flow_style=False, sort_keys=False, width=1000
-        )
-        round_trip = yaml.safe_load(payload)
-        _parse_trips(round_trip, schema, directory)
-        _atomic_replace(path, payload)
+        catalog = parse_trips(raw, reader)
+        payload = dump_yaml(raw)
+        parse_trips(parse_yaml(payload), reader)
+        atomic_replace(path, payload)
         return catalog
 
 

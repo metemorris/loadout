@@ -13,6 +13,7 @@ from inventory_toolkit.execution import (
     create_trip_execution,
     load_trip_executions,
 )
+from inventory_toolkit.models import PhysicalItem
 from inventory_toolkit.packing import (
     PackingPlan,
     PackingPlanCatalog,
@@ -20,6 +21,17 @@ from inventory_toolkit.packing import (
     PackingValidationError,
 )
 from inventory_toolkit.repository import CatalogSnapshot
+
+from .requests import PackingSelection
+
+
+def check_selection(request: PackingSelection, item: PhysicalItem, destination: str) -> None:
+    """Reject a stale row, source or destination before any write."""
+    expected = request.item_id, request.source, request.destination
+    if expected == (None, None, None):
+        return  # Older clients identify rows by plan, section and index only.
+    if expected != (item.id, item.current_location, destination):
+        raise PackingValidationError(["this item or its location changed since it was selected"])
 
 
 def execution_for_trip(

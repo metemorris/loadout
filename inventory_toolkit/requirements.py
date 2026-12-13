@@ -8,11 +8,12 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import yaml
+from .catalog import CatalogReader
 
-from .paths import default_data_directory
+if TYPE_CHECKING:
+    from .trips import Trip
 
 CATEGORY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 ID_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -95,20 +96,6 @@ class RequirementTemplateCatalog:
             raise RequirementTemplateNotFoundError(
                 "unknown activity template {!r}".format(template_id)
             )
-
-
-def _data_directory(data_dir: Optional[Path]) -> Path:
-    return Path(data_dir) if data_dir is not None else default_data_directory()
-
-
-def _read_yaml(path: Path) -> Any:
-    try:
-        with path.open("r", encoding="utf-8") as handle:
-            return yaml.safe_load(handle)
-    except FileNotFoundError:
-        raise RequirementValidationError(["missing file: {}".format(path)])
-    except yaml.YAMLError as exc:
-        raise RequirementValidationError(["{}: invalid YAML: {}".format(path.name, exc)])
 
 
 def _optional_string(value: Any, label: str, errors: List[str]) -> bool:
@@ -206,9 +193,10 @@ def _parse_category_list(raw: Any, label: str, errors: List[str]) -> Tuple[str, 
 
 
 def load_requirement_templates(data_dir: Optional[Path] = None) -> RequirementTemplateCatalog:
-    directory = _data_directory(data_dir)
-    raw = _read_yaml(directory / "activity_templates.yaml")
-    schema = _read_yaml(directory / "schema.yaml")
+    return CatalogReader(data_dir).templates
+
+
+def parse_templates(raw: Any, schema: Any) -> RequirementTemplateCatalog:
     errors: List[str] = []
     if not isinstance(schema, dict):
         raise RequirementValidationError(["schema.yaml: root must be a mapping"])
@@ -327,10 +315,13 @@ def _apply_overrides(
 def resolve_trip_requirements(
     trip_id: str, data_dir: Optional[Path] = None
 ) -> ResolvedTripRequirements:
-    from .trips import load_trip  # Local import avoids a module cycle during validation.
+    reader = CatalogReader(data_dir)
+    return requirements_for_trip(reader.trips.get(trip_id), reader.templates)
 
-    trip = load_trip(trip_id, data_dir)
-    templates = load_requirement_templates(data_dir)
+
+def requirements_for_trip(
+    trip: "Trip", templates: RequirementTemplateCatalog
+) -> ResolvedTripRequirements:
     activities: List[ResolvedActivityRequirements] = []
     required_totals: Dict[str, int] = {}
     optional_totals: Dict[str, int] = {}
